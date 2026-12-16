@@ -22,11 +22,11 @@ def _evaluate(key: str, inputs: dict[str, JsonValue]) -> tuple[EvaluationResult,
 
 
 async def evaluate_builtin(key: str, inputs: dict[str, JsonValue]) -> tuple[EvaluationResult, str | None]:
-    if key not in {"regex", "levenshtein_distance"}:
+    if key not in {"regex", "levenshtein_distance", "json_schema"}:
         return await asyncio.to_thread(_evaluate, key, inputs)
 
-    # Regex backtracking and edit distance can run for a long time. Run them in a
-    # process that can be terminated on timeout or scheduler shutdown.
+    # Regex backtracking, schema validation and edit distance can be expensive.
+    # Run them in a process that can be stopped on timeout or scheduler shutdown.
     request = json.dumps([key, inputs]).encode("ascii")
     process = await asyncio.create_subprocess_exec(
         sys.executable, "-m", __name__, stdin=asyncio.subprocess.PIPE,

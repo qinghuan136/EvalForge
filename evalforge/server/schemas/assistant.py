@@ -74,12 +74,20 @@ class AssistantConversationView(BaseModel):
     deferred_tool_requests: dict[str, JsonValue] | None
 
 
+class AssistantStop(BaseModel):
+    code: str
+    message: str
+    limit_kind: Literal["model_requests", "tool_calls"] | None = Field(default=None, exclude_if=lambda value: value is None)
+    tool_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    write_outcome: Literal["unknown"] | None = Field(default=None, exclude_if=lambda value: value is None)
+
+
 class AssistantSessionDetail(AssistantSessionSummary):
     messages: list[AssistantMessageView]
     conversation: AssistantConversationView
     status: str = "completed"
     actions: list[AssistantAction] = Field(default_factory=list)
-    error: dict[str, str] | None = None
+    error: AssistantStop | None = None
 
 
 class AssistantAction(BaseModel):

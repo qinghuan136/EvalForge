@@ -23,7 +23,7 @@ export type ToolStreamEvent = EventIdentity & (
   { type: 'tool_deferred'; requests: DeferredRequests }
 )
 export type ToolStatus = 'requested' | 'running' | 'awaiting_approval' | 'awaiting_result'
-  | 'success' | 'failed' | 'denied' | 'interrupted' | 'retried'
+  | 'success' | 'failed' | 'denied' | 'interrupted' | 'retried' | 'unconfirmed'
 export type ToolExecution = {
   id: string; toolCallId: string; tool: string; runId: string; args?: unknown; result?: unknown; status: ToolStatus
 }
@@ -38,7 +38,8 @@ export type LiveContent = { message?: string; pageContext?: PageContext; events:
 const unfinished = new Set<ToolStatus>(['requested', 'running', 'awaiting_approval', 'awaiting_result'])
 
 /** Turn native messages and this request's tool events into one display timeline. */
-export function conversationItems(conversation?: Conversation, live?: LiveContent): ConversationItem[] {
+export function conversationItems(conversation?: Conversation, live?: LiveContent,
+  { stopped, writeUnknown }: { stopped?: boolean; writeUnknown?: boolean } = {}): ConversationItem[] {
   const items: ConversationItem[] = []
   const groups = new Map<string, ExecutionGroup>()
   const calls = new Map<string, ToolExecution>()
@@ -106,6 +107,14 @@ export function conversationItems(conversation?: Conversation, live?: LiveConten
     if (event.type === 'tool_call') call(event.part, event.run_id, event.args_valid === true ? 'running' : 'requested')
     else if (event.type === 'tool_result') result(event.part, event.run_id)
     else deferred(event.requests, event.run_id)
+  }
+  if (stopped) {
+    const pendingWrites = new Set(writeUnknown ? conversation?.deferred_tool_requests?.approvals.map((part) => part.tool_call_id) : [])
+    for (const execution of latest.values()) {
+      if (unfinished.has(execution.status)) {
+        execution.status = pendingWrites.has(execution.toolCallId) ? 'unconfirmed' : 'interrupted'
+      }
+    }
   }
   return items
 }

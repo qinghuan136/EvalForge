@@ -1,10 +1,10 @@
 import { useRef, useState } from 'react'
 import type { FormEvent } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { privateKey } from '../../app/queryClient'
 import { Dialog } from '../../components/ui/Dialog'
 import { errorMessage } from '../../lib/api'
 import { importDataset } from './api'
+import { refreshDatasets } from './queries'
 
 function csvHeader(text: string) {
   const columns: string[] = []
@@ -47,7 +47,7 @@ export function ImportDialog({ userId, onClose, onImported }: {
   const mutation = useMutation({
     mutationFn: importDataset,
     onSuccess: (result) => {
-      void client.invalidateQueries({ queryKey: [...privateKey, userId, 'datasets'] })
+      refreshDatasets(client, userId)
       onImported(result.dataset_id)
     },
   })

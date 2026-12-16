@@ -5,20 +5,42 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Path, Request, Response
 
 from ..assistant.streaming import AssistantEventResponse, accepts_event_stream
-from ..dependencies import Authenticated, current_user, require_csrf
+from ..dependencies import Authenticated, SessionContext, current_user, require_csrf
 from ..schemas.assistant import (
     AssistantChatRequest, AssistantChatResponse, AssistantDecisionRequest, AssistantSessionCreate, AssistantSessionDetail,
     AssistantSessionList, AssistantSessionSummary,
     AssistantStreamRequest, ConversationId,
 )
 from ..services.assistant import AssistantService
+from ..schemas.assistant_settings import AssistantConnectionTestResponse, AssistantSettingsInput, AssistantSettingsResponse
 
 router = APIRouter(prefix="/api/v1/assistant", tags=["assistant"])
 routed_router = APIRouter(tags=["assistant"])
+settings_router = APIRouter(prefix="/api/v1/me/settings/assistant", tags=["personal settings"])
 
 
 def assistant_service(request: Request) -> AssistantService:
     return request.app.state.assistant
+
+
+@settings_router.get("", response_model=AssistantSettingsResponse)
+async def get_assistant_settings(identity: Authenticated = Depends(current_user),
+                                 service: AssistantService = Depends(assistant_service)):
+    return await service.personal_settings.get(identity.user.id, service.config)
+
+
+@settings_router.put("", response_model=AssistantSettingsResponse)
+async def save_assistant_settings(data: AssistantSettingsInput, identity: Authenticated = Depends(current_user),
+                                  _csrf: SessionContext = Depends(require_csrf),
+                                  service: AssistantService = Depends(assistant_service)):
+    return await service.personal_settings.save(identity.user.id, identity.session.auth_version, data, service.config)
+
+
+@settings_router.post("/test-connection", response_model=AssistantConnectionTestResponse)
+async def test_assistant_connection(data: AssistantSettingsInput, identity: Authenticated = Depends(current_user),
+                                    _csrf: SessionContext = Depends(require_csrf),
+                                    service: AssistantService = Depends(assistant_service)):
+    return await service.personal_settings.test_connection(identity.user.id, data, service.config)
 
 
 @router.get("/sessions", response_model=AssistantSessionList)

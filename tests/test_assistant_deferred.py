@@ -4,6 +4,7 @@ import asyncio
 import json
 import inspect
 from dataclasses import replace
+from hashlib import sha256
 from unittest.mock import patch
 
 from pydantic_ai.messages import ModelResponse, TextPart, ToolCallPart, ToolReturnPart
@@ -18,6 +19,7 @@ from evalforge.db.models import (
 )
 from evalforge.server.runner_connections import RegisteredConnection
 from evalforge.server.assistant.conversation_store import DatabaseConversationStore
+from evalforge.server.assistant.prompts import PLATFORM_SKILL
 from evalforge.server.services.assistant import AssistantService
 
 
@@ -82,7 +84,11 @@ class DeferredAssistantTests(APITestCase):
             return await db.scalar(select(func.count()).select_from(Runner))
 
     async def test_approve_restores_agent_executes_once_and_delivers_secret_outside_history(self):
-        with patch("evalforge.server.services.assistant.build_model", return_value=streaming_model(self.creator)):
+        def model(messages, info):
+            self.assertEqual((info.instructions or "").count(PLATFORM_SKILL), 1)
+            return self.creator(messages, info)
+
+        with patch("evalforge.server.services.assistant.build_model", return_value=streaming_model(model)):
             response = await self.message()
             self.assertEqual(response.status_code, 200, response.text)
             self.assertEqual([event for event, _ in frames(response)], ["tool_call", "tool_deferred", "approval_required", "done"])
@@ -137,6 +143,69 @@ class DeferredAssistantTests(APITestCase):
             self.assertEqual(set(returns), {"a", "b"})
             self.assertEqual(returns["b"]["outcome"], "denied")
         self.assertEqual(await self.runner_count(), 1)
+
+    async def test_evaluator_writes_require_approval_and_pin_the_reviewed_draft(self):
+        root = "/api/v1/evaluators/code"
+        next_call = None
+
+        def model(messages, _):
+            if isinstance(messages[-1].parts[-1], ToolReturnPart):
+                return ModelResponse(parts=[TextPart("审批已处理")])
+            return ModelResponse(parts=[next_call])
+
+        async def propose(tool, arguments):
+            nonlocal next_call
+            next_call = ToolCallPart(tool, arguments, tool_call_id=uuid4().hex)
+            response = await self.message("处理评分器")
+            self.assertEqual(response.status_code, 200, response.text)
+            card = dict(frames(response))["approval_required"]["cards"][0]
+            self.assertEqual((card["tool"], card["arguments"]), (tool, arguments))
+            return next_call.tool_call_id
+
+        async def approve(call_id):
+            response = await self.decide({call_id: True})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(frames(response)[-1][1]["status"], "completed")
+            self.revisions[0] = self.revisions[2]
+            return dict(frames(response))["tool_result"]["part"]["content"]
+
+        with patch("evalforge.server.services.assistant.build_model", return_value=streaming_model(model)):
+            call_id = await propose("EVALUATOR_create_evaluator", {"name": "草稿评分"})
+            self.assertEqual((await self.client.get(root)).json()["total"], 0)
+            created = await approve(call_id)
+            path = f"{root}/{created['id']}"
+            source = "def evaluate(context):\n    return {'score': 1}\n"
+            web_source = source.replace("1", "0")
+            args = {"evaluator_id": created["id"], "source_code": source, "expected_draft_hash": created["draft_hash"]}
+
+            call_id = await propose("EVALUATOR_save_draft", args)
+            self.assertIsNone((await self.client.get(path)).json()["draft_source_code"])
+            response = await self.client.patch(path + "/draft", json={"source_code": web_source})
+            self.assertEqual(response.status_code, 200, response.text)
+            rejected = await approve(call_id)
+            self.assertEqual(rejected["error"]["code"], "code_evaluator_draft_conflict")
+            self.assertEqual((await self.client.get(path)).json()["draft_source_code"], web_source)
+
+            call_id = await propose("EVALUATOR_save_draft", {**args, "expected_draft_hash": sha256(web_source.encode()).hexdigest()})
+            saved = await approve(call_id)
+            publish = {**args, "expected_draft_hash": saved["draft_hash"]}
+            call_id = await propose("EVALUATOR_publish_version", {**publish, "source_code": web_source})
+            self.assertEqual((await approve(call_id))["error"]["code"], "code_evaluator_draft_conflict")
+
+            call_id = await propose("EVALUATOR_publish_version", publish)
+            response = await self.client.patch(path + "/draft", json={"source_code": web_source})
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual((await approve(call_id))["error"]["code"], "code_evaluator_draft_conflict")
+            self.assertEqual((await self.client.get(path + "/versions")).json()["total"], 0)
+
+            call_id = await propose("EVALUATOR_publish_version", {
+                **publish, "source_code": web_source, "expected_draft_hash": sha256(web_source.encode()).hexdigest(),
+            })
+            self.assertEqual((await self.client.get(path + "/versions")).json()["total"], 0)
+            version = await approve(call_id)
+            self.assertEqual(version["version_number"], 1)
+            detail = await self.client.get(f"{path}/versions/{version['id']}")
+            self.assertEqual(detail.json()["source_code"], web_source)
 
     async def test_start_run_approval_routes_to_the_ready_runner_and_freezes_scope(self):
         runner = (await self.client.post("/api/v1/runners", json={"name": "测试 Runner"})).json()["runner"]
@@ -220,12 +289,15 @@ class DeferredAssistantTests(APITestCase):
             await self.message()
             with patch.object(DatabaseConversationStore, "save", side_effect=RuntimeError("storage unavailable")):
                 response = await self.decide({"create": True})
-            self.assertEqual(frames(response)[-1][0], "error")
+            event, error = frames(response)[-1]
+            self.assertEqual(event, "error")
+            self.assertEqual((error["code"], error["write_outcome"]), ("assistant_run_failed", "unknown"))
             self.assertIn("display", [event for event, _ in frames(response)])
             self.assertEqual(await self.runner_count(), 1)
             detail = (await self.client.get(self.path)).json()
             self.assertEqual(detail["status"], "failed")
             self.assertEqual(detail["actions"], [])
+            self.assertEqual(detail["error"], error)
             replay = await self.decide({"create": True}, version=detail["revision"])
             self.assertEqual(replay.status_code, 409)
             self.assertEqual(await self.runner_count(), 1)
@@ -338,11 +410,60 @@ class DeferredAssistantTests(APITestCase):
                     status="running", active_run_id=uuid4(), lease_expires_at=datetime.now(timezone.utc) - timedelta(seconds=10)))
             detail = (await self.client.get(self.path)).json()
             self.assertEqual(detail["status"], "failed")
-            self.assertEqual(detail["error"]["code"], "assistant_execution_uncertain")
+            self.assertEqual(detail["error"]["code"], "assistant_run_expired")
+            self.assertEqual(detail["error"]["write_outcome"], "unknown")
             self.assertEqual(detail["actions"], [])
             replay = await self.decide({"create": True})
             self.assertEqual(replay.json()["error"]["code"], "assistant_execution_uncertain")
             self.assertEqual(await self.runner_count(), 0)
+
+    async def test_run_limits_report_which_budget_stopped_the_turn(self):
+        for kind, batch in (("model_requests", 1), ("tool_calls", 21)):
+            requests = 0
+
+            def model(*_):
+                nonlocal requests
+                requests += 1
+                return ModelResponse(parts=[ToolCallPart("DATASET_list_datasets", {}, tool_call_id=f"{requests}-{index}")
+                                            for index in range(batch)])
+
+            with patch("evalforge.server.services.assistant.build_model", return_value=streaming_model(model)):
+                response = await self.message("检查执行预算")
+            events = frames(response)
+            event, error = events[-1]
+            self.assertEqual(event, "error", response.text)
+            self.assertEqual(error["code"], "assistant_limit_reached")
+            self.assertEqual(error["limit_kind"], kind)
+            self.assertEqual(requests, 10 if kind == "model_requests" else 1)
+            self.assertEqual(sum(name == "tool_result" for name, _ in events), 10 if kind == "model_requests" else 0)
+            self.assertEqual((await self.client.get(self.path)).json()["error"], error)
+
+    async def test_tool_timeout_may_recover_or_exhaust_retries(self):
+        async def stalled(*_):
+            await asyncio.Event().wait()
+
+        for recover in (True, False):
+            def model(messages, _):
+                if recover and any(isinstance(part, ToolReturnPart) for part in messages[-1].parts):
+                    return ModelResponse(parts=[TextPart("查询超时，但仍可回答")])
+                return ModelResponse(parts=[ToolCallPart("DATASET_list_datasets", {}, tool_call_id=uuid4().hex)])
+
+            with patch("evalforge.server.assistant.agent._DEFAULT_READ_TOOL_TIMEOUT", 0.03), \
+                 patch.object(self.service.datasets, "list_datasets", side_effect=stalled), \
+                 patch("evalforge.server.services.assistant.build_model", return_value=streaming_model(model)):
+                response = await self.message("查看数据集")
+            events = frames(response)
+            replies = [data["part"] for event, data in events if event == "tool_result"]
+            self.assertEqual(replies[0]["outcome"], "retried", response.text)
+            self.assertIn("Timed out", replies[0]["content"])
+            if recover:
+                self.assertEqual(events[-1][0], "done")
+                self.revisions[0] = self.revisions[1]
+            else:
+                event, error = events[-1]
+                self.assertEqual(event, "error")
+                self.assertEqual((error["code"], error["tool_name"]), ("assistant_tool_retries_exhausted", "DATASET_list_datasets"))
+                self.assertEqual((await self.client.get(self.path)).json()["error"], error)
 
     async def test_entry_and_state_failure_roll_back_as_one_transaction(self):
         with patch("evalforge.server.services.assistant.build_model", return_value=streaming_model(self.creator)):
@@ -404,3 +525,98 @@ class DeferredAssistantTests(APITestCase):
             self.revisions[3] = frames(first)[-1][1]['revision']
             resumed = await self.decide({'cancel': True}, version=3)
             self.assertEqual(frames(resumed)[-1][1]['status'], 'completed')
+
+    async def test_dataset_tools_defer_writes_and_keep_historical_snapshots(self):
+        base = "/api/v1/datasets"
+        reference = {"answer": "在订单页申请退款"}
+        source_input = {"question": "怎么退款？"}
+        source = (await self.client.post(f"{base}/import", data={"name": "来源集", "format": "jsonl"}, files={
+            "file": ("cases.jsonl", json.dumps({"input": source_input, "output": reference, "metadata": {"topic": "退款"}})),
+        })).json()
+        runner = (await self.client.post("/api/v1/runners", json={"name": "Runner"})).json()["runner"]["runner_id"]
+        await self.service.experiments.connections.register(runner, RegisteredConnection(
+            session_id="syncing", phase="syncing", capabilities=["http_json"],
+        ), 60)
+        run = await self.client.post(f"{base}/{source['dataset_id']}/experiments", json={
+            "name": "来源 Run", "execution_config": {"runner_id": runner, "agent_target_id": "agent"},
+        })
+        self.assertEqual(run.status_code, 201, run.text)
+        experiment_id = run.json()["experiment_id"]
+        async with self.database.transaction() as db:
+            job = await db.scalar(select(Job).where(Job.experiment_id == experiment_id))
+            job_id = job.job_id
+            job.status = "succeeded"
+            job.output, job.trace_id = {"task_output": {"answer": "实际执行输出"}}, "1" * 32
+
+        results = {}
+
+        def model(messages, _):
+            returned = {part.tool_call_id: part.content for part in messages[-1].parts if isinstance(part, ToolReturnPart)}
+            results.update(returned)
+            if not returned:
+                return ModelResponse(parts=[ToolCallPart("DATASET_create_dataset", {
+                    "name": "回归集", "description": "初始说明",
+                }, tool_call_id="create-dataset")])
+            dataset_id = results["create-dataset"]["dataset_id"]
+            if "create-dataset" in returned:
+                job_args = {"dataset_id": dataset_id, "experiment_id": experiment_id, "job_id": job_id}
+                return ModelResponse(parts=[
+                    ToolCallPart("DATASET_update_dataset", {"dataset_id": dataset_id, "name": "退款回归集"}, tool_call_id="rename"),
+                    ToolCallPart("DATASET_append_examples", {"dataset_id": dataset_id, "examples": [
+                        {"input": {"id": 1}, "output": {"answer": 1}, "metadata": {"manual": True}},
+                        {"input": {"id": 2}, "output": {}},
+                    ]}, tool_call_id="append"),
+                    ToolCallPart("DATASET_append_example_from_job", {**job_args, "input": {}}, tool_call_id="copy"),
+                    ToolCallPart("DATASET_append_example_from_job", job_args, tool_call_id="denied"),
+                    ToolCallPart("DATASET_append_example_from_job", {**job_args, "job_id": "missing"}, tool_call_id="missing"),
+                ])
+            if "copy" in returned:
+                return ModelResponse(parts=[
+                    ToolCallPart("DATASET_update_dataset", {"dataset_id": dataset_id, "description": None}, tool_call_id="clear"),
+                    ToolCallPart("DATASET_update_example", {"dataset_id": dataset_id,
+                        "example_id": results["append"]["example_ids"][0], "output": {}}, tool_call_id="edit"),
+                    ToolCallPart("DATASET_delete_example", {"dataset_id": dataset_id,
+                        "example_id": results["copy"]["example_ids"][0]}, tool_call_id="remove"),
+                ])
+            if "remove" in returned:
+                return ModelResponse(parts=[ToolCallPart("DATASET_list_dataset_versions", {
+                    "dataset_id": dataset_id, "page": 1, "pagesize": 2,
+                }, tool_call_id="versions")])
+            return ModelResponse(parts=[TextPart("回归集已更新")])
+
+        with patch("evalforge.server.services.assistant.build_model", return_value=streaming_model(model)):
+            requested = await self.message("维护退款回归数据集")
+            self.assertEqual(frames(requested)[-1][1]["status"], "awaiting_approval", requested.text)
+            self.assertEqual((await self.client.get(base)).json()["total"], 1)
+            pending = await self.decide({"create-dataset": True})
+            self.assertEqual(frames(pending)[-1][1]["status"], "awaiting_approval", pending.text)
+            dataset_id = results["create-dataset"]["dataset_id"]
+            path = f"{base}/{dataset_id}"
+            self.assertEqual((await self.client.get(f"{path}/examples")).json()["total"], 0)
+            cards = next(data["cards"] for event, data in frames(pending) if event == "approval_required")
+            copy_card = next(card for card in cards if card["tool_call_id"] == "copy")
+            self.assertEqual(copy_card["arguments"], {"dataset_id": dataset_id, "experiment_id": experiment_id,
+                                                      "job_id": job_id, "input": {}})
+            self.assertIn(f"数据集 #{dataset_id}", copy_card["description"])
+            revised = await self.decide({"rename": True, "append": True, "copy": True, "denied": False, "missing": True}, version=2)
+            self.assertEqual(frames(revised)[-1][1]["status"], "awaiting_approval", revised.text)
+            self.assertEqual(results["rename"]["description"], "初始说明")
+            self.assertEqual(results["missing"]["error"]["code"], "job_not_found")
+            self.assertEqual((await self.client.get(f"{path}/examples")).json()["total"], 3)
+            completed = await self.decide({"clear": True, "edit": True, "remove": True}, version=3)
+            self.assertEqual(frames(completed)[-1][1]["status"], "completed", completed.text)
+            self.assertNotIn("approval_required", [event for event, _ in frames(completed)])
+
+        self.assertIsNone(results["clear"]["description"])
+        self.assertEqual(results["clear"]["name"], "退款回归集")
+        self.assertEqual(results["versions"]["total"], 5)
+        self.assertEqual([item["dataset_version_id"] for item in results["versions"]["items"]],
+                         [results["remove"]["dataset_version_id"], results["edit"]["dataset_version_id"]])
+        first, second = (await self.client.get(f"{path}/examples")).json()["items"]
+        self.assertEqual(first, {"example_id": results["edit"]["example_id"], "input": {"id": 1}, "output": {},
+                                 "metadata": {"manual": True}})
+        self.assertEqual(second["example_id"], results["append"]["example_ids"][1])
+        old = (await self.client.get(f"{path}/examples", params={"version_id": results["copy"]["dataset_version_id"]})).json()
+        saved = old["items"][-1]
+        self.assertEqual(saved, {"example_id": results["remove"]["example_id"], "input": {}, "output": reference,
+            "metadata": {"topic": "退款", "source_job": {"experiment_id": experiment_id, "job_id": job_id, "trace_id": "1" * 32}}})

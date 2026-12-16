@@ -16,16 +16,19 @@ class APIError(Exception):
     def __init__(self, status: int, code: str, message: str):
         self.status, self.code, self.message = status, code, message
 
+    def payload(self) -> dict[str, str]:
+        return {"code": self.code, "message": self.message}
 
-def error_response(status: int, code: str, message: str) -> JSONResponse:
-    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status,
+
+def error_response(status: int, code: str, message: str, **details: str) -> JSONResponse:
+    return JSONResponse({"error": {"code": code, "message": message, **details}}, status_code=status,
                         headers={"Cache-Control": "no-store"})
 
 
 def install_handlers(app: FastAPI) -> None:
     @app.exception_handler(APIError)
     async def business_error(request: Request, exc: APIError):
-        return error_response(exc.status, exc.code, exc.message)
+        return error_response(exc.status, **exc.payload())
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request: Request, exc: RequestValidationError):

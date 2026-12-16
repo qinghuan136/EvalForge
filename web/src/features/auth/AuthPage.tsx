@@ -16,6 +16,18 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
 
+  async function enterDemo() {
+    setPending(true)
+    setError('')
+    try {
+      await login({ username: 'demo', password: 'EvalForge-Demo-2026' })
+      window.location.assign('/demo/start')
+    } catch (error) {
+      setError(errorMessage(error))
+      setPending(false)
+    }
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending) return
@@ -66,6 +78,13 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }) {
         {!registering && state?.registeredUsername
           ? <p className="auth-notice" role="status">账号已注册，请登录。</p>
           : null}
+        {!registering && import.meta.env.VITE_EVALFORGE_DEMO === 'true' && (
+          <div className="demo-access">
+            <p>本地演示环境 · 公共账号，请勿上传敏感数据。</p>
+            <button className="button button-primary" type="button" disabled={pending}
+              onClick={() => void enterDemo()}>进入演示，查看实验对比 →</button>
+          </div>
+        )}
         <form onSubmit={submit} className="auth-form">
           <fieldset disabled={pending}>
             <label className="field">

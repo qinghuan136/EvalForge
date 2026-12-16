@@ -72,13 +72,14 @@ export function getConfig(group: string, signal: AbortSignal) {
 export function getVersions(group: string, signal: AbortSignal) {
   return getAllPages<ExperimentConfig>(`/experiment-configs/${group}/versions`, signal)
 }
-export function getRuns({ page, group, version, status }: {
-  page: number; group?: string; version?: number; status?: RunStatus
+export function getRuns({ page, group, version, status, dataset }: {
+  page: number; group?: string; version?: number; status?: RunStatus; dataset?: number
 }, signal: AbortSignal) {
   const params = new URLSearchParams({ page: String(page), pagesize: '20' })
   if (group) params.set('group_id', group)
   if (version) params.set('version', String(version))
   if (status) params.set('status', status)
+  if (dataset) params.set('dataset_id', String(dataset))
   return apiRequest<Page<Experiment>>(`/experiment-runs?${params}`, { signal })
 }
 export function getExperiment(id: number, signal: AbortSignal) {

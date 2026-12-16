@@ -12,6 +12,7 @@
     <div class="ef-brand"><span class="ef-mark" aria-hidden="true"><span></span><span></span><span></span></span><span>EvalForge</span></div>
     <nav aria-label="主导航" class="ef-nav">
       <button type="button" data-nav="experiments" aria-current="page">实验</button>
+      <button type="button" data-nav="compare">对比</button>
       <button type="button" data-nav="datasets">数据集</button>
       <button type="button" data-nav="runners">Runners</button>
     </nav>
@@ -171,6 +172,26 @@
   #ef-product .ef-checks { display:flex; gap:8px 16px; flex-wrap:wrap; min-width:0; margin:0; padding:8px 10px 10px; border:1px solid var(--line); border-radius:5px; }
   #ef-product .ef-checks legend { padding-inline:4px; }
   #ef-product .ef-file { max-width:100%; padding-block:6px; }
+  #ef-product .ef-compare-pickers { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)) auto; gap:12px; align-items:end; }
+  #ef-product .ef-compare-pickers .ef-caption { grid-column:1/-1; }
+  #ef-product .ef-compare-switch { display:flex; gap:6px; flex-wrap:wrap; }
+  #ef-product .ef-compare-switch .ef-button[aria-pressed="true"] { color:var(--accent); background:var(--tint); border-color:var(--accent); }
+  #ef-product .ef-compare-stats { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:13px; }
+  #ef-product .ef-compare-stat { display:grid; align-content:start; gap:8px; padding:15px 16px; }
+  #ef-product .ef-compare-stat .ef-detail-count { margin-top:0; font-size:23px; }
+  #ef-product .ef-compare-stat h2 { font-size:14px; }
+  #ef-product .ef-compare-rate { display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:8px; font-size:12px; color:var(--muted); }
+  #ef-product .ef-compare-rate .ef-track { max-width:none; margin:0; height:5px; }
+  #ef-product .ef-compare-rate .ef-track > span.baseline { background:#8a9ea3; }
+  #ef-product .ef-compare-aggregate { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:13px; align-items:start; }
+  #ef-product .ef-compare-summary td, #ef-product .ef-compare-summary tbody th { height:42px; }
+  #ef-product .ef-compare-samples th:first-child { width:43%; }
+  #ef-product .ef-compare-samples :is(td,th) { padding-block:7px; }
+  #ef-product .ef-modal[data-kind="compare-sample"] { width:min(860px,calc(100% - 24px)); }
+  #ef-product .ef-compare-lane { display:grid; gap:10px; align-content:start; }
+  #ef-product .ef-compare-lane > h3 { color:var(--ink); font-size:14px; }
+  #ef-product .ef-compare-lane .ef-kv { margin-top:0; }
+  #ef-product .ef-compare-lane > .ef-caption { overflow-wrap:anywhere; }
   @media(max-width:790px) {
     #ef-product { grid-template-columns:137px minmax(0,1fr); }
     #ef-product .ef-content, #ef-product .ef-top { padding-inline:17px; }
@@ -206,6 +227,11 @@
     #ef-product .ef-exps th:first-child { padding-left:8px; }
     #ef-product .ef-badge { gap:3px; padding-inline:4px; font-size:11px; }
     #ef-product .ef-progress-value { font-size:11px; }
+    #ef-product .ef-compare-pickers { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+    #ef-product .ef-compare-pickers .ef-button { grid-column:1/-1; justify-self:start; }
+    #ef-product :is(.ef-compare-stats,.ef-compare-aggregate) { grid-template-columns:minmax(0,1fr); }
+    #ef-product .ef-compare-samples :is(td,th):first-child { padding-left:8px; }
+    #ef-product .ef-compare-samples :is(td,th) { font-size:11.5px; }
   }
   @media (pointer:coarse) {
     #ef-product .ef-nav button, #ef-product .ef-button, #ef-product .ef-select, #ef-product .ef-input, #ef-product .ef-search input { min-height:44px; }
@@ -246,13 +272,17 @@
     { id:20, name:"空数据集", version:null, desc:"用于展示无版本状态。", samples:[] }
   ];
   // Historical snapshots are reachable from experiments that already reference them.
-  const history = new Map([["12:2", datasets[0].samples.slice(0,2)]]);
+  const history = new Map([["12:2", [
+    datasets[0].samples[0],
+    {...datasets[0].samples[1], output:{answer:"可在「账户 → 订单记录」查看。"}}
+  ]]]);
   const runners = [
     { id:"runner-01", name:"本地 Runner", enabled:true, connection:{online:true,phase:"ready",capabilities:["http_json","http_sse"]}, last:"刚刚" },
     { id:"runner-02", name:"检索 Runner", enabled:true, connection:{online:true,phase:"ready",capabilities:["http_json"]}, last:"刚刚" },
     { id:"runner-03", name:"测试 Runner", enabled:true, connection:{online:false,phase:"disconnected",capabilities:[]}, last:"昨天 17:40" }
   ];
-  const state = { view:"experiments", dataset:12, exp:null, expPage:1, datasetPage:1, runnerPage:1, jobPage:1, jobStatus:"", confirm:false };
+  const state = { view:"experiments", dataset:12, exp:null, expPage:1, datasetPage:1, runnerPage:1, jobPage:1, jobStatus:"", confirm:false,
+    baselineRun:103, comparisonRun:106, compareMode:"summary", compareFilter:"all", comparePage:1 };
   const findData = id => datasets.find(item => item.id === Number(id));
   const samplesAt = (data, version) => version === data.version ? data.samples : history.get(data.id + ":" + version) ?? [];
   const v = id => id == null ? "暂无版本" : "版本 #" + id;
@@ -280,12 +310,15 @@
     const samples = samplesAt(findData(config.dataset), config.version);
     const jobs = Array.from({length:samples.length * (config.repetitions ?? 1)}, (_, i) => {
       const sample = samples[i % samples.length], status = statuses[i] ?? "queued", succeeded = status === "succeeded";
+      const wrongAnswer = config.wrongAnswers?.[i];
       const evaluation = succeeded && config.evaluation && i !== config.waitingIndex
-        ? [{name:config.evaluation,score:i === config.errorIndex ? null : 1,label:i === config.errorIndex ? null : "true",
-            explanation:i === config.errorIndex ? null : "实际输出满足本次评测条件。",error:i === config.errorIndex ? "实际输出缺少评分需要的字段。" : null}] : [];
+        ? [{name:config.evaluation,score:i === config.errorIndex ? null : wrongAnswer ? 0 : 1,
+            label:i === config.errorIndex ? null : wrongAnswer ? "false" : "true",
+            explanation:i === config.errorIndex ? null : wrongAnswer ? "实际答案与参考不一致。" : "实际输出满足本次评测条件。",
+            error:i === config.errorIndex ? "实际输出缺少评分需要的字段。" : null}] : [];
       return { id:config.id + "-" + (i + 1), example:i % samples.length + 101, repeat:Math.floor(i / samples.length) + 1,
-        sample, status, output:succeeded ? (i === config.errorIndex ? {} : sample.output) : null,
-        duration:succeeded ? 342.5 + i * 29 : null, http:succeeded ? 200 : null,
+        sample, status, output:succeeded ? (i === config.errorIndex ? {} : wrongAnswer ? {answer:wrongAnswer} : sample.output) : null,
+        duration:succeeded ? (config.latency ?? 342.5) + i * 29 : null, http:succeeded ? 200 : null,
         started:["succeeded","failed","running"].includes(status) ? config.stamp : null,
         ended:["succeeded","failed"].includes(status) ? config.stamp : null,
         error:status === "failed" ? {code:"agent_timeout",message:"等待 Agent 响应超时。"} : null, evaluation };
@@ -293,9 +326,14 @@
     return {...config, jobs};
   }
   const experiments = [
-    makeExperiment({id:106,name:"客服问答回归",dataset:12,version:3,status:"completed",runner:"runner-01",target:"qa-agent",evaluation:"答案匹配",errorIndex:2,stamp:"11-12 14:32"},["succeeded","succeeded","succeeded","succeeded"]),
+    makeExperiment({id:106,name:"客服问答回归",dataset:12,version:3,status:"completed",runner:"runner-01",target:"qa-agent",evaluation:"答案匹配",
+      configVersion:5, evaluationVersion:2, errorIndex:2, latency:306.5, wrongAnswers:{3:"电子发票只能联系人工客服申请。"}, stamp:"11-12 14:32"},
+      ["succeeded","succeeded","succeeded","succeeded"]),
     makeExperiment({id:105,name:"检索质量对比",dataset:15,version:8,status:"running",runner:"runner-02",target:"rag-agent",evaluation:"检索召回",waitingIndex:0,stamp:"11-12 14:08"},["succeeded","running","queued"]),
     makeExperiment({id:104,name:"流式响应冒烟测试",dataset:18,version:11,status:"pending",runner:"runner-01",target:"qa-agent",stream:true,stamp:"11-12 13:46"},["assigned"]),
+    makeExperiment({id:103,name:"客服问答基线",dataset:12,version:3,status:"completed",runner:"runner-01",target:"qa-agent",evaluation:"答案匹配",
+      configVersion:4, evaluationVersion:2, wrongAnswers:{0:"退款会在当天到账。",1:"请联系人工客服查询订单。"}, stamp:"11-12 11:20"},
+      ["succeeded","succeeded","succeeded","succeeded"]),
     makeExperiment({id:102,name:"客服接口超时排查",dataset:12,version:2,status:"completed",runner:"runner-01",target:"qa-agent",stamp:"11-11 16:54"},["failed","succeeded"])
   ];
   const current = () => experiments.find(item => item.id === state.exp);
@@ -310,13 +348,13 @@
   const scoreCount = progress => progress.expected ? progress.completed + " / " + progress.expected : "—";
   function render(focus = false) {
     const nav = state.view === "detail" ? "experiments" : state.view;
-    const navName = { experiments:"实验", datasets:"数据集", runners:"Runners" }[nav];
+    const navName = { experiments:"实验", compare:"对比", datasets:"数据集", runners:"Runners" }[nav];
     root.querySelectorAll(".ef-nav button").forEach(el => {
       if (el.dataset.nav === nav) el.setAttribute("aria-current","page");
       else el.removeAttribute("aria-current");
     });
     root.querySelector("#ef-crumb").textContent = "工作台 / " + navName + (state.view === "detail" ? " / EXP-" + state.exp : "");
-    screen.innerHTML = ({experiments:experimentList,detail:experimentDetail,datasets:datasetList,runners:runnerList}[state.view])();
+    screen.innerHTML = ({experiments:experimentList,detail:experimentDetail,compare:comparePage,datasets:datasetList,runners:runnerList}[state.view])();
     if (focus) {
       const title = screen.querySelector("h1");
       title.tabIndex = -1;
@@ -358,6 +396,155 @@
       '<span class="ef-minor">第 ' + job.repeat + ' 次</span></th><td>' + badge(job.status) + '</td><td>' + (job.duration == null ? "—" : job.duration + " ms") +
       '</td><td>' + (job.http ?? "—") + '</td><td>' + scoreCount(p) + (p.errors ? '<span class="ef-minor">' + p.errors + ' 项错误</span>' : '') + '</td></tr>';}).join("") +
       '</tbody></table></div>' : '<p class="ef-empty">没有符合此状态的 Job。</p>') + pagination(items,state.jobPage,"jobPage","个 Job") + '</section></div>';
+  }
+  const changes = {
+    improved:["succeeded","改善"], regressed:["failed","退步"], unchanged:["pending","持平"],
+    evaluationIssue:["cancelling","评分异常"], executionIssue:["failed","执行异常"],
+    revised:["cancelling","修订不同"], incompatible:["cancelling","口径不同"],
+    baselineOnly:["pending","仅基线"], candidateOnly:["pending","仅对比"]
+  };
+  function changeBadge(change) {
+    const [tone,label] = changes[change];
+    return badge(tone,label);
+  }
+  function compareGrade(run, job) {
+    if (!job) return {label:"未运行", tone:"pending"};
+    if (job.status !== "succeeded") return {label:jobLabels[job.status], tone:"failed"};
+    if (!run.evaluation) return {label:"未配置", tone:"pending"};
+    const evaluation = job.evaluation.find(item => item.name === run.evaluation);
+    if (evaluation?.error) return {label:"评分错误", tone:"cancelling", error:evaluation.error};
+    if (evaluation?.score == null) return {label:"未评分", tone:"pending"};
+    const passed = evaluation.score === 1;
+    return {label:passed ? "通过" : "未通过", tone:passed ? "succeeded" : "failed", passed,
+      score:evaluation.score, explanation:evaluation.explanation};
+  }
+  function compareRuns() {
+    const baseline = experiments.find(item => item.id === state.baselineRun);
+    const candidate = experiments.find(item => item.id === state.comparisonRun);
+    const aligned = new Map();
+    const comparable = Boolean(baseline.evaluation && baseline.evaluation === candidate.evaluation &&
+      baseline.evaluationVersion === candidate.evaluationVersion);
+    for (const [side, run] of [["base",baseline],["other",candidate]]) {
+      for (const job of run.jobs) {
+        const key = [run.dataset, job.example, job.repeat].join(":");
+        if (!aligned.has(key)) aligned.set(key,{key});
+        aligned.get(key)[side] = job;
+      }
+    }
+    const rows = Array.from(aligned.values(), row => {
+      const {base,other} = row;
+      const left = compareGrade(baseline,base), right = compareGrade(candidate,other);
+      // The demo's version snapshots share sample objects only when the revision is unchanged.
+      const sameRevision = Boolean(base && other && base.sample === other.sample);
+      let change;
+      if (!base || !other) change = base ? "baselineOnly" : "candidateOnly";
+      else if (!sameRevision) change = "revised";
+      else if (base.status !== "succeeded" || other.status !== "succeeded") change = "executionIssue";
+      else if (!comparable) change = "incompatible";
+      else if (left.passed === undefined || right.passed === undefined) change = "evaluationIssue";
+      else if (left.passed === right.passed) change = "unchanged";
+      else change = right.passed ? "improved" : "regressed";
+      return {...row, left, right, change, sameRevision};
+    });
+    return {baseline, candidate, rows, comparable};
+  }
+  function comparePage() {
+    const comparison = compareRuns();
+    const {baseline,candidate} = comparison;
+    const options = experiments.filter(item => item.status === "completed");
+    const picker = (label, id, run, opposite) => '<div class="ef-field"><label for="' + id + '">' + label + '</label>' +
+      '<select class="ef-select" id="' + id + '" aria-describedby="' + id + '-meta">' + options.map(item =>
+        option(item.id,"Run #" + item.id + " · " + item.name,item.id === run.id,item.id === opposite.id)).join("") +
+      '</select><small id="' + id + '-meta">' + safe(findData(run.dataset).name) + ' · ' + v(run.version) +
+      (run.configVersion ? ' · 配置 v' + run.configVersion : '') + '</small></div>';
+    const mode = (key,label) => button(label,'data-compare-mode="' + key + '" aria-pressed="' + (key === state.compareMode) + '"');
+    return heading("结果对比","选择两次 Run，查看整体表现与逐样本变化。") +
+      '<div class="ef-stack"><section class="ef-panel ef-inner ef-compare-pickers" aria-label="选择对比 Run">' +
+      picker("基线 Run","ef-compare-baseline",baseline,candidate) +
+      picker("对比 Run","ef-compare-candidate",candidate,baseline) +
+      button("⇄ 互换 Run",'data-action="compare-swap"') + '</section>' +
+      '<div class="ef-compare-switch" role="group" aria-label="对比视图">' + mode("summary","汇总统计") + mode("samples","逐样本对比") + '</div>' +
+      (state.compareMode === "summary" ? compareSummary(comparison) : compareSamples(comparison)) + '</div>';
+  }
+  const percent = (passed,total) => total ? Number((100 * passed / total).toFixed(1)) : null;
+  function compareSummary({baseline,candidate,rows,comparable}) {
+    const scope = rows.filter(row => row.sameRevision);
+    const valid = scope.filter(row => row.left.passed !== undefined && row.right.passed !== undefined);
+    const pairedTimes = scope.filter(row => row.base.duration != null && row.other.duration != null);
+    const rate = (key,label,tone) => {
+      const passed = valid.filter(row => row[key].passed).length;
+      return '<div class="ef-compare-rate"><span>' + label + '</span><span class="ef-track" aria-hidden="true"><span class="' + tone +
+        '" style="width:' + percent(passed,valid.length) + '%"></span></span><strong>' + percent(passed,valid.length) + '%</strong></div>';
+    };
+    const pointDelta = valid.length ? 100 * (valid.filter(row => row.right.passed).length - valid.filter(row => row.left.passed).length) / valid.length : 0;
+    const signed = value => (value > 0 ? "+" : "") + Number(value.toFixed(1));
+    const average = side => Math.round(pairedTimes.reduce((total,row) => total + row[side].duration,0) / pairedTimes.length);
+    const leftMs = pairedTimes.length ? average("base") : null, rightMs = pairedTimes.length ? average("other") : null;
+    const count = key => rows.filter(row => row.change === key).length;
+    const stats = [[baseline,"基线"],[candidate,"对比"]].map(([run,label]) => {
+      const progress = scores(run);
+      return '<tr><th scope="row">' + label + ' <span class="ef-minor">Run #' + run.id + '</span></th><td>' + run.jobs.length +
+        '</td><td>' + run.jobs.filter(job => job.status === "succeeded").length + '</td><td>' +
+        progress.completed + ' / ' + progress.expected + '</td><td>' + progress.errors + '</td></tr>';
+    }).join("");
+    return '<div class="ef-compare-stats"><section class="ef-panel ef-compare-stat"><h2>' +
+      (comparable ? safe(baseline.evaluation) + "通过率" : "评分通过率") + '</h2>' +
+      (comparable && valid.length ? '<div class="ef-detail-count">' + signed(pointDelta) + '<small>个百分点</small></div>' +
+        rate("left","基线","baseline") + rate("right","对比","candidate") + '<p class="ef-caption">' + valid.length + ' 组评分有效的配对</p>' :
+        '<p class="ef-caption">' + (comparable ? "暂无两边都有效的评分。" : "两边评分口径不同或缺少评分配置。") + '</p>') +
+      '</section><section class="ef-panel ef-compare-stat"><h2>平均执行耗时</h2>' +
+      (pairedTimes.length ? '<div class="ef-detail-count">' + leftMs + ' → ' + rightMs + '<small>ms</small></div>' +
+        '<p class="ef-caption">' + signed(rightMs - leftMs) + ' ms · ' + pairedTimes.length + ' 组两边均有耗时的配对</p>' :
+        '<p class="ef-caption">暂无可比较的执行耗时。</p>') +
+      '</section><section class="ef-panel ef-compare-stat"><h2>样本覆盖</h2><div class="ef-detail-count">' + scope.length +
+      '<small>组同修订配对</small></div><p class="ef-caption">仅基线 ' + count("baselineOnly") + ' · 仅对比 ' + count("candidateOnly") +
+      ' · 修订不同 ' + count("revised") + '</p></section></div>' +
+      '<div class="ef-compare-aggregate"><section class="ef-panel" aria-label="Run 执行统计"><div class="ef-toolbar"><h2>Run 执行统计</h2></div>' +
+      '<table class="ef-compare-summary"><thead><tr><th scope="col">Run</th><th scope="col">Job 数</th><th scope="col">成功</th>' +
+      '<th scope="col">已评 / 应评</th><th scope="col">评分错误</th></tr></thead><tbody>' + stats + '</tbody></table></section>' +
+      '<section class="ef-panel ef-inner ef-stack"><h2>样本变化</h2>' +
+      kv([["改善",count("improved")],["退步",count("regressed")],["持平",count("unchanged")],
+        ["评分异常",count("evaluationIssue")],["执行异常",count("executionIssue")],["评分口径不同",count("incompatible")]]) +
+      (count("regressed") ? '<div>' + button("查看退步样本",'data-compare-mode="samples" data-compare-preset="regressed"') + '</div>' : '') + '</section></div>';
+  }
+  function compareSamples({baseline,candidate,rows}) {
+    const items = rows.filter(row => state.compareFilter === "all" || row.change === state.compareFilter);
+    return '<section class="ef-panel" aria-label="逐样本对比"><div class="ef-toolbar ef-section-head"><h2>样本列表</h2>' +
+      '<label>变化 <select id="ef-compare-filter" class="ef-select">' + option("all","全部样本",state.compareFilter === "all") +
+      Object.entries(changes).map(([key,[,label]])=>option(key,label,state.compareFilter === key)).join("") + '</select></label></div>' +
+      (items.length ? '<table class="ef-compare-samples"><thead><tr><th scope="col">样本</th><th scope="col">基线 #' + baseline.id +
+        '</th><th scope="col">对比 #' + candidate.id + '</th><th scope="col">变化</th></tr></thead><tbody>' +
+        pageItems(items,state.comparePage).map(row => {
+          const job = row.base ?? row.other;
+          const text = Object.values(job.sample.input).find(value => typeof value === "string");
+          return '<tr><th scope="row">' + link("样本 #" + job.example,'data-compare-sample="' + safe(row.key) + '" aria-haspopup="dialog"') +
+            '<span class="ef-minor">' + safe(text ?? "查看样本输入") + '</span></th>' +
+            '<td>' + badge(row.left.tone,row.left.label) + '</td><td>' + badge(row.right.tone,row.right.label) +
+            '</td><td>' + changeBadge(row.change) + '</td></tr>';
+        }).join("") + '</tbody></table>' : '<p class="ef-empty">没有符合筛选条件的样本。</p>') +
+      pagination(items,state.comparePage,"comparePage","组样本") + '</section>';
+  }
+  function compareSampleDialog(key) {
+    const {baseline,candidate,rows} = compareRuns();
+    const row = rows.find(item => item.key === key);
+    if (!row) return;
+    const lane = (label,run,job,grade) => '<section class="ef-panel ef-inner ef-compare-lane"><h3>' + label + ' · Run #' + run.id +
+      '</h3><p class="ef-caption">' + safe(run.name) + '</p>' +
+      (!job ? '<p class="ef-caption">此 Run 未包含该样本。</p>' :
+        '<div>' + badge(grade.tone,grade.label) + '</div>' +
+        (row.sameRevision ? '' : json("请求输入",job.sample.input) + json("参考答案",job.sample.output)) +
+        (job.status === "succeeded" ? json("Agent 实际输出",job.output) : '<p class="ef-caption">未保存 Agent 输出。</p>') +
+        kv([["Job","JOB-" + job.id],["执行耗时",job.duration == null ? "—" : job.duration + " ms"],
+          ["评分项",run.evaluation ? run.evaluation + (run.evaluationVersion ? ' v' + run.evaluationVersion : '') : "未配置"],
+          ["评分",grade.score ?? "—"]]) +
+        (grade.explanation ? '<p class="ef-caption">' + safe(grade.explanation) + '</p>' : '') +
+        (grade.error || job.error ? '<p class="ef-error">' + safe(grade.error ?? job.error.message) + '</p>' : '')) + '</section>';
+    const sample = (row.base ?? row.other).sample;
+    show("compare-sample","样本 #" + (row.base ?? row.other).example + " · 对比详情",changes[row.change][1],
+      '<div class="ef-modal-body ef-stack">' +
+      (row.sameRevision ? '<div class="ef-preview">' + json("共同输入",sample.input) + json("参考答案",sample.output) + '</div>' : '') +
+      '<div class="ef-preview">' + lane("基线",baseline,row.base,row.left) + lane("对比",candidate,row.other,row.right) + '</div></div>' +
+      '<div class="ef-modal-foot">' + button("关闭",'data-action="close"') + '</div>');
   }
   function resourceList(items, page, key, unit, content) {
     return '<section class="ef-panel"><ul class="ef-resource-list">' + pageItems(items,page).map(content).join("") +
@@ -578,6 +765,13 @@
     const a = el.dataset;
     if (a.nav) return navigate(a.nav);
     if (a.open) return navigate("detail",Number(a.open));
+    if (a.compareMode) {
+      state.compareMode = a.compareMode;
+      if (a.comparePreset) Object.assign(state,{compareFilter:a.comparePreset,comparePage:1});
+      render();
+      return screen.querySelector('.ef-compare-switch [data-compare-mode="' + a.compareMode + '"]').focus();
+    }
+    if (a.compareSample) return compareSampleDialog(a.compareSample);
     if (a.dataset) {
       const d = findData(a.dataset);
       return datasetDialog(d,a.version ? Number(a.version) : d.version);
@@ -601,6 +795,12 @@
       return;
     }
     switch (a.action) {
+      case "compare-swap":
+        [state.baselineRun,state.comparisonRun] = [state.comparisonRun,state.baselineRun];
+        Object.assign(state,{compareFilter:"all",comparePage:1});
+        render();
+        screen.querySelector('[data-action="compare-swap"]').focus();
+        return announce("已互换基线 Run 和对比 Run");
       case "create": return createDialog();
       case "import": return importDialog();
       case "close": return modal.close();
@@ -629,6 +829,15 @@
       Object.assign(state,{jobStatus:target.value,jobPage:1});
       render();
       screen.querySelector("#ef-job-status").focus();
+    } else if (target.id === "ef-compare-baseline" || target.id === "ef-compare-candidate") {
+      const field = target.id === "ef-compare-baseline" ? "baselineRun" : "comparisonRun";
+      Object.assign(state,{[field]:Number(target.value),compareFilter:"all",comparePage:1});
+      render();
+      screen.querySelector("#" + target.id).focus();
+    } else if (target.id === "ef-compare-filter") {
+      Object.assign(state,{compareFilter:target.value,comparePage:1});
+      render();
+      screen.querySelector("#ef-compare-filter").focus();
     } else if (target.form?.id === "ef-create-form") updateCreate(target.name === "dataset");
     else if (target.form?.id === "ef-import-form") {
       if (target.name === "format") {

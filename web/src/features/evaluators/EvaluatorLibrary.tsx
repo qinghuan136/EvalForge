@@ -13,6 +13,8 @@ import './evaluators.css'
 const builtinNames: Record<string, string> = {
   exact_match: '精确匹配', contains: '包含文本', regex: '正则匹配',
   levenshtein_distance: '编辑距离', json_distance: 'JSON 差异',
+  json_schema: 'JSON Schema 校验', json_subset: 'JSON 子集匹配', numeric_match: '数值容差匹配',
+  list_f1: '列表 F1', retrieval_recall_at_k: '检索 Recall@K',
 }
 const codeListUrl = '/evaluators?kind=code'
 

@@ -11,17 +11,18 @@ from .orm.auth import Runner, RunnerCredential, User
 from .orm.datasets import Dataset, DatasetExample, DatasetExampleRevision, DatasetVersion
 from .orm.evaluators import (
     BuiltinEvaluator, CodeEvaluator, CodeEvaluatorVersion, DatasetEvaluators, Evaluator,
-    LLMEvaluator,
+    LLMEvaluator, LLMEvaluatorVersion,
 )
 from .orm.experiments import Experiment, ExperimentDatasetExample, Job, JobEvaluation
 from .orm.experiment_configs import ExperimentConfig
+from .orm.settings import UserSetting
 from .orm.traces import Span, Trace
 
 __all__ = [
     "Base", "AssistantMessage", "AssistantSession", "Dataset", "DatasetVersion", "DatasetExample", "DatasetExampleRevision",
     "Experiment", "ExperimentDatasetExample", "Job", "JobEvaluation",
-    "Evaluator", "CodeEvaluator", "CodeEvaluatorVersion", "LLMEvaluator", "BuiltinEvaluator",
+    "Evaluator", "CodeEvaluator", "CodeEvaluatorVersion", "LLMEvaluator", "LLMEvaluatorVersion", "BuiltinEvaluator",
     "DatasetEvaluators", "ExperimentConfig", "RunnerAttempt", "User", "Runner", "RunnerCredential",
     "Trace", "Span",
-    "AssistantConversationRecord", "AssistantConversationEntry",
+    "AssistantConversationRecord", "AssistantConversationEntry", "UserSetting",
 ]

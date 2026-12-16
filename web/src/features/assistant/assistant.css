@@ -23,10 +23,10 @@
   height: 48px;
   padding: 0;
   border: 1px solid var(--color-accent-hover);
-  border-radius: 16px;
+  border-radius: 13px;
   background: var(--color-accent);
-  color: white;
-  box-shadow: 0 4px 16px rgb(35 49 57 / 16%);
+  color: var(--color-on-accent);
+  box-shadow: 0 4px 16px rgb(0 0 0 / 36%);
   cursor: grab;
   touch-action: none;
   user-select: none;
@@ -34,7 +34,7 @@
 }
 .assistant-launcher:hover { background: var(--color-accent-hover); }
 .assistant-launcher:active { cursor: grabbing; }
-.assistant-busy-dot { position: absolute; right: 5px; top: 5px; width: 7px; height: 7px; border: 1px solid var(--color-accent); border-radius: 50%; background: white; }
+.assistant-busy-dot { position: absolute; right: 5px; top: 5px; width: 7px; height: 7px; border: 1px solid var(--color-accent); border-radius: 50%; background: var(--color-on-accent); }
 .assistant-panel {
   position: fixed;
   z-index: 1;
@@ -48,18 +48,19 @@
   border: 1px solid var(--color-border);
   border-radius: 12px;
   background: var(--color-surface);
-  box-shadow: 0 8px 36px rgb(35 49 57 / 12%), 0 2px 6px rgb(35 49 57 / 5%);
+  box-shadow: 0 18px 72px rgb(0 0 0 / 55%);
   pointer-events: auto;
   outline: none;
 }
 .assistant-panel[hidden] { display: none; }
 .assistant-panel-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 14px 16px 12px; border-bottom: 1px solid var(--color-divider); }
 .assistant-panel-header > div:first-child { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.assistant-panel-header { background: linear-gradient(110deg, var(--color-active), transparent 60%); border-radius: 12px 12px 0 0; }
 .assistant-panel-header h2 { margin: 0; font-size: 16px; font-weight: 650; white-space: nowrap; }
 .assistant-panel-header span { font-size: 12px; }
 .assistant-header-actions { display: flex; gap: 2px; }
 .assistant-panel .button { min-height: 32px; font-size: 12px; }
-.assistant-context { display: grid; gap: 2px; padding: 10px 16px; background: var(--color-surface-muted); overflow-wrap: anywhere; }
+.assistant-context { display: grid; gap: 2px; border-left: 3px solid var(--color-baseline); padding: 10px 16px; background: var(--color-surface-muted); overflow-wrap: anywhere; }
 .assistant-context > span { font-size: 11px; }
 .assistant-context strong { font-size: 13px; font-weight: 600; }
 .assistant-context small { font-size: 11px; }
@@ -69,7 +70,12 @@
 .assistant-record > button { flex: none; padding-inline: 6px; color: var(--color-text-muted); }
 .assistant-panel-body { position: relative; display: flex; flex-direction: column; gap: 14px; flex: 1; min-height: 0; padding: 16px; overflow-y: auto; overflow-wrap: anywhere; overscroll-behavior: contain; }
 .assistant-panel .assistant-messages { max-height: none; overflow: visible; flex: none; gap: 12px; }
-.assistant-panel .assistant-messages li { border-radius: 5px; padding: 10px 12px; font-size: 13px; }
+.assistant-panel .assistant-messages li { border-radius: 5px; padding: 10px 12px; font-size: 13px; line-height: 1.75; }
+.assistant-panel .assistant-messages [data-role="user"] {
+  justify-self: end; max-width: 91%; background: var(--color-active); border-color: #c1f96c25; border-radius: 12px 12px 3px 12px;
+}
+.assistant-panel .assistant-messages [data-role="assistant"] { background: transparent; border: 0; padding-inline: 2px; }
+.assistant-panel .assistant-messages [data-role="assistant"] strong { color: var(--color-accent); }
 .assistant-panel .assistant-messages strong { font-size: 12px; }
 .assistant-panel .assistant-messages pre { font: 11px/1.6 var(--font-mono); }
 .assistant-panel .assistant-messages summary { cursor: pointer; color: var(--color-text-muted); font-size: 12px; }

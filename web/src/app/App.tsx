@@ -9,6 +9,8 @@ import { BuiltinEvaluatorPage, EvaluatorLibrary } from '../features/evaluators/E
 import { ExperimentConfigsPage } from '../features/experiments/ExperimentConfigsPage'
 import { ExperimentDetail } from '../features/experiments/ExperimentDetail'
 import { ExperimentRunsPage } from '../features/experiments/ExperimentRunsPage'
+import { ComparisonPage } from '../features/comparisons/ComparisonPage'
+import { comparisonPath } from '../features/comparisons/api'
 import { configListPath, legacyRunDetailPattern, runDetailPath, runDetailPattern, runListPath } from '../features/experiments/routes'
 import { TracesPage } from '../features/traces/TracesPage'
 import { TraceDetailPage } from '../features/traces/TraceDetailPage'
@@ -65,6 +67,7 @@ export function App() {
         <Route path="/runners" element={<RunnersPage userId={user.id} />} />
         <Route path={configListPath} element={<ExperimentConfigsPage userId={user.id} />} />
         <Route path={runListPath} element={<ExperimentRunsPage userId={user.id} />} />
+        <Route path={comparisonPath} element={<ComparisonPage userId={user.id} />} />
         <Route path={runDetailPattern} element={<ExperimentDetail userId={user.id} />} />
         <Route path={legacyRunDetailPattern} element={<LegacyRunDetail />} />
         <Route path="/traces" element={<TracesPage userId={user.id} />} />

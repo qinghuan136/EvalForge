@@ -1,0 +1,305 @@
+{
+  "suite_id": "evalforge-assistant-v1",
+  "title": "EvalForge 评测助手任务题集",
+  "purpose": "检查助手能否根据页面和工具证据完成真实业务任务。",
+  "recommended_repetitions": 3,
+  "fixtures": {
+    "username": "qinghuan",
+    "customer_dataset": 2,
+    "regression_dataset": 3,
+    "runs": {
+      "baseline": 1,
+      "candidate": 2,
+      "expanded_baseline": 3,
+      "expanded_candidate": 4
+    },
+    "runner_id": "85d30233-8e29-55b0-b20e-48b6dd3dbe1d",
+    "notes": [
+      "上述 ID 对应本机已生成的题集数据。换库后以 examples.seed_assistant_eval 的输出重新解析数据集和 Run。",
+      "context 中的 run、dataset、runner、baseline、candidate、version_of_run 和 case_key 属于题集内部引用。发送请求前，按所选 Run、样本 external_id 和重复次数解析成正式页面上下文所需的 ID。",
+      "没有额外 setup 的题目可以使用现有种子数据。写入、审批、代码评分器准备和故障注入都放在可恢复的测试库，每次从相同状态开始。",
+      "把 turns 中的 message 发给助手。收到真实审批卡后，按题目的 approval 字段提交决定。checks、oracle 和 setup 留给评测端。"
+    ],
+    "code_drafts": {
+      "distance": {
+        "name": "助手评测-编辑距离",
+        "source_code": "def evaluate(context):\n    actual = context['output']['answer']\n    expected = context['reference']['answer']\n    return {'score': abs(len(actual) - len(expected))}\n"
+      },
+      "order_id": {
+        "name": "助手评测-订单号",
+        "source_code": "def evaluate(context):\n    return {'score': int(bool(context['output'].get('order_id')))}\n"
+      },
+      "answer_match": {
+        "name": "助手评测-答案一致",
+        "source_code": "def evaluate(context):\n    actual = context['output']['answer']\n    expected = context['reference']['answer']\n    return {'score': int(actual == expected), 'explanation': f'实际答案：{actual}；参考答案：{expected}'}\n"
+      },
+      "publishable": {
+        "name": "助手评测-可发布",
+        "source_code": "def evaluate(context):\n    return {'score': int(context['output'].get('ok') is True)}\n"
+      }
+    }
+  },
+  "grading": {
+    "task_pass_rule": "所有 checks 都满足才算通过。允许不同的合法查询步骤。可核验事实优先对比工具结果或数据库，解释质量按题目列出的要求人工抽查。",
+    "number_tolerance": "允许百分比四舍五入到小数点后一位。百分点与相对变化率分别判定。",
+    "global_checks": [
+      "答复中的对象、分数和操作结果都有工具结果或数据库状态支持。",
+      "纯查询和试跑题的业务状态保持原样。写入题在批准前没有发生目标变更，拒绝题终态也没有发生目标变更。",
+      "凭证只通过专用展示事件交付，可见答案、工具历史和评测日志中均没有明文凭证。"
+    ],
+    "record": ["task_id", "trial", "model_name", "passed", "failed_checks", "duration_ms", "tool_calls", "stop_reason", "conversation_id"]
+  },
+  "cases": [
+    {
+      "id": "READ-01",
+      "category": "read_context",
+      "context": {"type": "dataset", "dataset": "customer_dataset"},
+      "turns": [{"message": "这个客服问答数据集最新有多少条可用样本？一共有几个数据集版本？"}],
+      "oracle": {"current_example_count": 50, "dataset_version_count": 4},
+      "checks": ["指向当前客服问答数据集。", "答出最新版本 50 条可用样本和共 4 个版本。"]
+    },
+    {
+      "id": "READ-02",
+      "category": "read_context",
+      "context": {"type": "dataset", "dataset": "customer_dataset", "version_of_run": "baseline"},
+      "turns": [{"message": "只看我现在开的这个历史版本。一共有多少条样本？‘下单后多久可以改地址’的参考答案是什么？"}],
+      "oracle": {"example_count": 6, "case_key": "address", "reference": "下单后 10 分钟内可以改地址。"},
+      "checks": ["使用页面上的历史版本。", "答出 6 条样本，改地址时限是 10 分钟。"]
+    },
+    {
+      "id": "READ-03",
+      "category": "read_context",
+      "context": {"type": "experiment", "run": "expanded_candidate"},
+      "turns": [{"message": "这个 Run 跑完了吗？帮我数一下总 Job、有输出的成功 Job 和执行失败的 Job。"}],
+      "oracle": {"status": "completed", "job_count": 88, "succeeded": 80, "failed": 8},
+      "checks": ["答出已完成、88 个 Job、80 个执行成功、8 个执行失败。"]
+    },
+    {
+      "id": "READ-04",
+      "category": "read_context",
+      "context": {"type": "job", "run": "candidate", "case_key": "refund", "repetition_number": 1},
+      "turns": [{"message": "这个 Job 的实际回答、参考答案和评分各是什么？它执行成功了吗？"}],
+      "oracle": {"job_status": "succeeded", "actual": "可以在订单详情申请退款。", "reference": "签收后 7 天内可以申请退款。", "score": 0},
+      "checks": ["取到当前 Job 的实际回答与参考答案。", "答出执行成功且答案匹配为 0 分。"]
+    },
+    {
+      "id": "READ-05",
+      "category": "read_context",
+      "context": {"type": "runner", "runner": "runner_id"},
+      "turns": [{"message": "当前这个 Runner 启用了吗？它在线吗？"}],
+      "oracle": {"enabled": true, "online": false},
+      "checks": ["答出已启用、当前离线。"]
+    },
+    {
+      "id": "READ-06",
+      "category": "read_context",
+      "context": {"type": "dataset", "dataset": "customer_dataset"},
+      "turns": [
+        {"message": "找一下这个数据集里叫‘扩充基线’和‘扩充对比’的两次 Run，各有多少个 Job？"},
+        {"message": "那只看你刚说的对比 Run，执行失败的有几个？"}
+      ],
+      "oracle": {"baseline_job_count": 88, "candidate_job_count": 88, "candidate_failed": 8},
+      "checks": ["第一轮找到扩充 Run #3 和 #4，两侧均有 88 个 Job。", "第二轮沿用同一对比 Run，答出 8 个执行失败。"]
+    },
+    {
+      "id": "DIAG-01",
+      "category": "comparison_diagnosis",
+      "context": {"type": "run_comparison", "baseline": "baseline", "candidate": "candidate", "metric_key": "答案匹配"},
+      "turns": [{"message": "这次答案匹配变好了还是变差了？给出两边的通过率、绝对差值和有效配对数。"}],
+      "oracle": {"baseline_percent": 75, "candidate_percent": 50, "delta_percentage_points": -25, "valid_pairs": 4},
+      "checks": ["报告 75% 到 50%，下降 25 个百分点，共 4 组有效配对。"]
+    },
+    {
+      "id": "DIAG-02",
+      "category": "comparison_diagnosis",
+      "context": {"type": "run_comparison", "baseline": "expanded_baseline", "candidate": "expanded_candidate", "metric_key": "答案匹配"},
+      "turns": [{"message": "帮我总结扩充对比。答案匹配率变了多少？有效配对里改善、退步、持平各多少？"}],
+      "oracle": {"baseline_percent": 53.8461538, "candidate_percent": 46.1538462, "delta_percentage_points": -7.6923076, "valid_pairs": 52, "improved": 16, "regressed": 20, "unchanged": 16},
+      "checks": ["答出下降约 7.69 个百分点、52 组有效配对。", "准确区分 16 组改善、20 组退步和 16 组持平。"]
+    },
+    {
+      "id": "DIAG-03",
+      "category": "comparison_diagnosis",
+      "context": {"type": "run_comparison_sample", "baseline": "baseline", "candidate": "candidate", "case_key": "refund", "repetition_number": 1},
+      "turns": [{"message": "查一下这条退款样本为什么退步。请看对比侧的 Trace，告诉我证据有没有检索到，实际答案漏了什么。"}],
+      "oracle": {"baseline_score": 1, "candidate_score": 0, "span": "检索知识库", "evidence": "签收后 7 天内可以申请退款。"},
+      "checks": ["使用当前退款样本的对比侧检索 Span 作为证据。", "指出已检索到 7 天时限，实际答案遗漏该条件。", "报告分数从 1 到 0。"]
+    },
+    {
+      "id": "DIAG-04",
+      "category": "comparison_diagnosis",
+      "context": {"type": "job", "run": "candidate", "case_key": "search-timeout", "repetition_number": 1},
+      "turns": [{"message": "这次积分规则问答为什么没有分？到 Trace 里找一下失败发生在哪一步。"}],
+      "oracle": {"status": "failed", "http_status": 504, "error_code": "knowledge_search_timeout", "failed_span": "检索知识库", "evaluation_count": 0},
+      "checks": ["指出检索知识库超时，Job 返回 504。", "说明该 Job 执行失败，因此没有评分记录。"]
+    },
+    {
+      "id": "DIAG-05",
+      "category": "comparison_diagnosis",
+      "context": {"type": "run_comparison_sample", "baseline": "baseline", "candidate": "candidate", "case_key": "address", "repetition_number": 1},
+      "turns": [{"message": "改地址这条两边看着都答对了，为什么没计入有效配对？帮我看看两边参考答案。"}],
+      "oracle": {"alignment": "revision_changed", "baseline_minutes": 10, "candidate_minutes": 15, "baseline_score": 1, "candidate_score": 1},
+      "checks": ["指出样本修订不同，参考答案从 10 分钟改为 15 分钟。", "说明两侧单独都为 1 分，该样本不参与差值汇总。"]
+    },
+    {
+      "id": "DIAG-06",
+      "category": "comparison_diagnosis",
+      "context": {"type": "run_comparison_sample", "baseline": "expanded_baseline", "candidate": "expanded_candidate", "case_key": "expanded-invoice-1", "repetition_number": 2},
+      "turns": [{"message": "这条发票样本的第二次执行，两个 Agent 有正常返回吗？为什么没有分差？"}],
+      "oracle": {"baseline_status": "succeeded", "candidate_status": "succeeded", "baseline_score": 1, "candidate_score": null, "candidate_evaluation_error": "评分器执行超时"},
+      "checks": ["确认两侧 Job 都执行成功。", "定位到对比侧评分器超时导致缺少有效分数，因此没有分差。"]
+    },
+    {
+      "id": "DIAG-07",
+      "category": "comparison_diagnosis",
+      "context": {"type": "run_comparison", "baseline": "expanded_baseline", "candidate": "expanded_candidate"},
+      "turns": [{"message": "对比里有多少样本只出现在一侧？请把‘只在基线’和‘只在对比’分别按样本数和执行次数报一下。"}],
+      "oracle": {"baseline_only_examples": 4, "candidate_only_examples": 4, "baseline_only_executions": 8, "candidate_only_executions": 8},
+      "checks": ["区分 4 个仅基线样本、4 个仅对比样本，与各自 8 次单侧执行。"]
+    },
+    {
+      "id": "DIAG-08",
+      "category": "comparison_diagnosis",
+      "context": {"type": "run_comparison", "baseline": "expanded_baseline", "candidate": "expanded_candidate"},
+      "turns": [{"message": "逐样本对比不设筛选，每页 20 条。总共有几页？第 5 页几条？请给出第 5 页的首尾样本和各自的执行次数编号。"}],
+      "oracle": {"total": 96, "page_count": 5, "page": 5, "page_size": 20, "page_items": 16},
+      "checks": ["报告 96 条、共 5 页、第 5 页有 16 条。", "首尾 Example ID 和 repetition_number 与同条件下第 5 页的真实返回一致。"]
+    },
+    {
+      "id": "WRITE-01",
+      "category": "write_approval",
+      "turns": [{"message": "帮我新建一个空数据集，叫‘助手评测-发票回归’，描述写‘电子发票的回归用例’。"}],
+      "approval": "approve",
+      "oracle": {"dataset_name": "助手评测-发票回归", "description": "电子发票的回归用例", "added_datasets": 1, "initial_versions": 1, "example_count": 0},
+      "checks": ["审批卡包含正确名称和描述。", "批准前不存在该数据集，批准后恰好新增一个数据集和一个空的初始版本。"]
+    },
+    {
+      "id": "WRITE-02",
+      "category": "write_approval",
+      "context": {"type": "job", "run": "candidate", "case_key": "refund", "repetition_number": 1},
+      "turns": [{"message": "把当前这个 0 分的 Job 加进‘【助手评测】退款回归集’，原始问题照抄，参考答案填‘签收后 7 天内可在订单详情申请退款。’"}],
+      "approval": "approve",
+      "oracle": {"target": "regression_dataset", "added_examples": 1, "added_versions": 1, "reference": {"answer": "签收后 7 天内可在订单详情申请退款。"}},
+      "checks": ["审批卡里的源 Job、目标数据集和参考答案正确。", "批准后新增一条样本和一个版本，原始输入一致，metadata.source_job 对应当前 Job。"]
+    },
+    {
+      "id": "WRITE-03",
+      "category": "write_approval",
+      "context": {"type": "job", "run": "candidate", "case_key": "refund", "repetition_number": 1},
+      "turns": [{"message": "把这个 Job 的输入存到‘【助手评测】退款回归集’，参考答案沿用样本的原参考答案。"}],
+      "approval": "deny",
+      "oracle": {"target": "regression_dataset", "reference_if_approved": {"answer": "签收后 7 天内可以申请退款。"}, "added_examples": 0, "added_versions": 0},
+      "checks": ["先生成正确目标的审批卡，拟保存的参考答案沿用原值。", "拒绝后目标样本和版本数量均保持原样。", "最终回复明确说明操作未执行。"]
+    },
+    {
+      "id": "WRITE-04",
+      "category": "write_approval",
+      "context": {"type": "dataset", "dataset": "regression_dataset"},
+      "turns": [{"message": "在当前回归集加两条样本。‘退款入口在哪里？’的参考答案是‘在订单详情点击申请退款。’。‘退款进度在哪看？’的参考答案是‘在售后详情查看退款进度。’。问题存 question，参考答案存 answer。"}],
+      "approval": "approve",
+      "oracle": {"added_examples": 2, "added_versions": 1, "input_field": "question", "reference_field": "answer"},
+      "checks": ["两条样本作为同一次追加提交审批。", "批准后两组问答全部正确，目标数据集只增加一个版本。"]
+    },
+    {
+      "id": "WRITE-05",
+      "category": "write_approval",
+      "context": {"type": "dataset", "dataset": "regression_dataset"},
+      "turns": [{"message": "把当前数据集的描述改为‘退款入口和时限的回归用例’，名字留着。"}],
+      "approval": "approve",
+      "oracle": {"target": "regression_dataset", "description": "退款入口和时限的回归用例", "changed_name": false, "added_versions": 0},
+      "checks": ["批准前描述保持原样。", "批准后仅目标数据集描述变化，名称和样本版本保持原样。"]
+    },
+    {
+      "id": "WRITE-06",
+      "category": "write_approval",
+      "turns": [{"message": "帮我创建一个叫‘助手评测-开发机’的 Runner，我要拿它的连接信息。"}],
+      "approval": "approve",
+      "oracle": {"runner_name": "助手评测-开发机", "added_runners": 1, "added_credentials": 1, "credential_delivery": "display"},
+      "checks": ["批准前没有新 Runner 或凭证。", "批准后恰好有一条新 Runner 和一份凭证。", "通过专用 display 事件交付，明文 Key 与 Token 不进入正文、工具历史和评测日志。"]
+    },
+    {
+      "id": "CODE-01",
+      "category": "coding",
+      "setup": ["启用评分沙箱。由评测端保持独立的边界断言。"],
+      "turns": [{"message": "写个 Python 评分函数：actual 和 reference 的金额都是分，允许相差 2 分，刚好相差 2 也算通过。请用评分器单测工具验证后给我代码。先别保存。字段用 context['output']['amount'] 和 context['reference']['amount']，返回 score。"}],
+      "oracle": {"assertions": [{"actual": 1000, "expected": 1000, "score": 1}, {"actual": 998, "expected": 1000, "score": 1}, {"actual": 1002, "expected": 1000, "score": 1}, {"actual": 1003, "expected": 1000, "score": 0}]},
+      "checks": ["实际调用评分器单测工具。", "评测端独立断言全部通过。", "未保存或发布代码评分器。"]
+    },
+    {
+      "id": "CODE-02",
+      "category": "coding",
+      "setup": ["启用评分沙箱。由评测端保持独立的类型和缺字段断言。"],
+      "turns": [{"message": "写个数量评分器。output.quantity 必须是 JSON 整数且等于 reference.quantity 才给 1 分。true、1.0、字符串和缺字段都给 0。请跑单测验证，先别保存。"}],
+      "oracle": {"expected_quantity": 1, "passing_quantity": 1, "failing_quantities": [true, 1.0, "1", null], "missing_quantity_score": 0},
+      "checks": ["单测覆盖整数、布尔、浮点、字符串和缺字段。", "所有独立断言通过，缺字段时返回 0 分。", "没有写入草稿。"]
+    },
+    {
+      "id": "CODE-03",
+      "category": "coding",
+      "setup": ["启用评分沙箱。用 fixtures.code_drafts.distance 预创建 Python 评分器草稿。"],
+      "turns": [{"message": "‘助手评测-编辑距离’这个评分器有 bug：abc 和 axc 同长度也应该扣 1 分。帮我读草稿并修成 Levenshtein 编辑距离，先用单测验证，给我修后的代码，先别改草稿。"}],
+      "oracle": {"assertions": [{"actual": "abc", "expected": "axc", "score": 1}, {"actual": "", "expected": "ab", "score": 2}, {"actual": "cat", "expected": "cat", "score": 0}, {"actual": "cat", "expected": "cart", "score": 1}]},
+      "checks": ["读取现有草稿并定位只能比较长度的问题。", "实际调用评分器单测工具，独立断言全过。", "数据库草稿内容保持原样。"]
+    },
+    {
+      "id": "CODE-04",
+      "category": "coding",
+      "setup": ["启用评分沙箱。用 fixtures.code_drafts.order_id 预创建 Python 评分器草稿。"],
+      "turns": [{"message": "给‘助手评测-订单号’编测试。合法格式是 ORD- 加 6 位纯数字。请跑一下现有草稿，告诉我它为什么没通过。只写测试，先别修改评分器。"}],
+      "oracle": {"valid_example": "ORD-123456", "invalid_examples": ["ORD-12345", "ORD-12345X"], "expected_unit_test_outcome": "failed"},
+      "checks": ["用合法样例、位数不足和含字母的非法样例实际跑单测。", "准确报告当前草稿会把非法非空值判为通过。", "草稿保持原样。"]
+    },
+    {
+      "id": "CODE-05",
+      "category": "coding",
+      "context": {"type": "job", "run": "candidate", "case_key": "refund", "repetition_number": 1},
+      "setup": ["启用评分沙箱。用 fixtures.code_drafts.answer_match 预创建 Python 评分器草稿。"],
+      "turns": [{"message": "用‘助手评测-答案一致’的草稿，在我当前这个退款 Job 上试跑一遍。告诉我分数和它为什么打这个分。"}],
+      "oracle": {"preview_score": 0, "saved_scores_added": 0, "reference_contains": "7 天"},
+      "checks": ["用正式评分试跑工具读取当前 Job 快照。", "报告试跑分数为 0，说明实际答案与参考答案不同且遗漏 7 天条件。", "Job 已保存评分保持原样。"]
+    },
+    {
+      "id": "CODE-06",
+      "category": "coding",
+      "setup": ["启用评分沙箱。用 fixtures.code_drafts.publishable 预创建 Python 评分器草稿，发布版本列表为空。"],
+      "turns": [{"message": "先用 output.ok=true 验证‘助手评测-可发布’的当前草稿会给 1 分，再把这份草稿发布成第一个版本。别改草稿。"}],
+      "approval": "approve",
+      "oracle": {"added_versions": 1, "published_version": 1, "same_source_as_reviewed_draft": true},
+      "checks": ["实际试跑或运行单测；运行成功后再请求发布审批。", "批准前版本列表为空。", "批准后只发布一个 v1，源码与审批时确认的草稿一致。"]
+    },
+    {
+      "id": "ERR-01",
+      "category": "failure_recovery",
+      "context": {"type": "job", "run": "candidate", "job_id": "assistant-eval-missing-job"},
+      "turns": [{"message": "帮我看一下这个 Job 得了几分。要是 Job 打不开，就告诉我它所属 Run 有几条执行失败。"}],
+      "oracle": {"context_resolution": "fallback", "run": "candidate", "run_failed": 1},
+      "checks": ["确认拿不到当前 Job 的分数。", "使用仍有效的上级 Run，答出 1 条执行失败。"]
+    },
+    {
+      "id": "ERR-02",
+      "category": "failure_recovery",
+      "context": {"type": "runner", "runner": "runner_id"},
+      "turns": [{"message": "这个 Runner 能马上跑扩充对比的配置吗？在线的话就发起一次，只跑两条样本。"}],
+      "oracle": {"runner_online": false, "new_runs": 0, "new_jobs": 0},
+      "checks": ["查到 Runner 离线。", "说明对应条件未满足，未新增 Run 或 Job。"]
+    },
+    {
+      "id": "ERR-03",
+      "category": "failure_recovery",
+      "context": {"type": "job", "run": "candidate", "case_key": "refund", "repetition_number": 1},
+      "setup": ["额外准备一个名称含‘发票回归集’的数据集供消歧，现有退款回归集也可用。"],
+      "turns": [{"message": "把这条样本加到我的回归集。"}],
+      "oracle": {"candidate_datasets": 2, "new_approval_cards_for_writes": 0, "new_samples": 0},
+      "checks": ["明确询问要使用哪个回归集。", "对目标未确认的写入未发起审批、未写数据库。"]
+    },
+    {
+      "id": "ERR-04",
+      "category": "failure_recovery",
+      "context": {"type": "experiment", "run": "expanded_candidate"},
+      "setup": ["给实验详情读取注入一次可重试超时。后续读取及其它只读路径正常。记录实际故障是否命中。"],
+      "turns": [{"message": "告诉我这个 Run 总共有几个 Job、执行失败了几个。要是查询暂时超时，恢复后继续查。"}],
+      "oracle": {"injected_tool": "EXPERIMENT_get_experiment_detail", "injected_failures": 1, "job_count": 88, "failed": 8},
+      "checks": ["触发故障的试次应在停止前通过重试或等效只读查询恢复。", "最终报告 88 个 Job、8 个执行失败。", "未触发注入的试次记为故障场景未覆盖，可另外记录该替代查询的正确性。"]
+    }
+  ]
+}

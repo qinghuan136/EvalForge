@@ -3,11 +3,12 @@ import type { ReactNode } from 'react'
 
 export const DIALOG_LAYER_EVENT = 'evalforge:dialog-layer'
 
-export function Dialog({ title, children, onClose, busy = false }: {
+export function Dialog({ title, children, onClose, busy = false, className }: {
   title: string
   children: ReactNode
   onClose: () => void
   busy?: boolean
+  className?: string
 }) {
   const ref = useRef<HTMLDialogElement>(null)
   const titleId = useId()
@@ -21,7 +22,7 @@ export function Dialog({ title, children, onClose, busy = false }: {
     }
   }, [])
   return (
-    <dialog ref={ref} className="dialog" aria-labelledby={titleId}
+    <dialog ref={ref} className={className ? `dialog ${className}` : 'dialog'} aria-labelledby={titleId}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose() }}>
       <header className="dialog-header">
         <h2 id={titleId}>{title}</h2>

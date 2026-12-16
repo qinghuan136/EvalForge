@@ -5,7 +5,8 @@ import { privateKey } from '../../app/queryClient'
 import { Dialog } from '../../components/ui/Dialog'
 import { errorMessage } from '../../lib/api'
 import { useAssistantPageContext } from '../assistant/AssistantPageContext'
-import { DatasetDetail } from '../datasets/DatasetsPage'
+import { AddJobToDatasetDialog } from '../datasets/AddJobToDatasetDialog'
+import { DatasetDetail } from '../datasets/DatasetDetail'
 import { cancelExperiment, getExperiment, getJob, getJobs, processed, statusLabels } from './api'
 import { JobOutputPreview } from './JobOutputPreview'
 import { configPath, runListReturnTo } from './routes'
@@ -17,6 +18,8 @@ function JobDialog({ userId, experimentId, jobId, running, streamOutput, onClose
   userId: number; experimentId: number; jobId: string; running: boolean; streamOutput: boolean; onClose: () => void
 }) {
   const location = useLocation()
+  const [adding, setAdding] = useState(false)
+  const [datasetNotice, setDatasetNotice] = useState('')
   const job = useQuery({
     queryKey: [...privateKey, userId, 'job', experimentId, jobId],
     queryFn: ({ signal }) => getJob(experimentId, jobId, signal),
@@ -24,7 +27,7 @@ function JobDialog({ userId, experimentId, jobId, running, streamOutput, onClose
   })
   useAssistantPageContext({ type: 'job', experiment_id: experimentId, job_id: jobId },
     job.data ? `样本 #${job.data.example_id} · 第 ${job.data.repetition_number} 次` : undefined)
-  return <Dialog title="Job 详情" onClose={onClose}><div className="dialog-body">
+  return <><Dialog title="Job 详情" onClose={onClose}><div className="dialog-body">
     {job.isPending ? <p role="status">正在加载 Job…</p> : null}
     {job.isError ? <><p className="error-message" role="alert">{errorMessage(job.error)}</p><button className="button" onClick={() => void job.refetch()}>重试</button></> : null}
     {job.data ? <>
@@ -33,7 +36,9 @@ function JobDialog({ userId, experimentId, jobId, running, streamOutput, onClose
         {job.data.trace_id ? <Link className="button" to={`/traces?trace_id=${encodeURIComponent(job.data.trace_id)}`}
           state={{ jobReturnTo: location.pathname + location.search }}>查看调用链</Link>
           : <span className="muted">尚未关联调用链</span>}
+        <button className="button" onClick={() => setAdding(true)}>添加到数据集</button>
       </div>
+      {datasetNotice ? <p className="dataset-notice" role="status">{datasetNotice}</p> : null}
       {streamOutput && (job.data.status === 'assigned' || job.data.status === 'running') ?
         <JobOutputPreview key={jobId} userId={userId} experimentId={experimentId} jobId={jobId} /> : null}
       <dl className="detail-list">
@@ -48,6 +53,10 @@ function JobDialog({ userId, experimentId, jobId, running, streamOutput, onClose
       {job.data.evaluations.length ? job.data.evaluations.map((item, index) => <div className="example" key={index}><h4>{item.name}</h4><p>分数 {item.score ?? '暂无'}，标签 {item.label ?? '暂无'}</p>{item.explanation ? <p>{item.explanation}</p> : null}{item.error ? <p className="error-message">{item.error}</p> : null}</div>) : <p className="muted">暂无已保存的评分。</p>}
     </> : null}
   </div></Dialog>
+    {adding && job.data ? <AddJobToDatasetDialog userId={userId} experimentId={experimentId} jobId={jobId}
+      input={job.data.input} reference={job.data.reference} onClose={() => setAdding(false)}
+      onSaved={(message) => { setDatasetNotice(message); setAdding(false) }} /> : null}
+  </>
 }
 
 export function ExperimentDetail({ userId }: { userId: number }) {
@@ -112,7 +121,9 @@ function ExperimentDetailPage({ userId, id }: { userId: number; id: number }) {
     {detail.isError ? <div><p className="error-message" role="alert">{errorMessage(detail.error)}</p><button className="button" onClick={() => void detail.refetch()}>重试</button></div> : null}
     {item ? <>
       <div className="experiment-overview">
-        <section className="detail-panel"><h2>执行进度</h2><p className="progress-number">{processed(item.progress)} / {item.progress.job_count}</p><p className="muted">个 Job 已处理</p>
+        <section className="detail-panel"><h2>执行进度</h2>
+          <p className="progress-number">{processed(item.progress)} / {item.progress.job_count}</p><progress className="run-completion" aria-label="Job 执行进度" max={item.progress.job_count || 1} value={processed(item.progress)} />
+          <p className="muted">已处理 Job 数量</p>
           <dl className="detail-list">{jobStatuses.map((status) => <div key={status}><dt>{statusLabels[status]}</dt><dd>{item.progress[status as keyof typeof item.progress] as number}</dd></div>)}</dl>
           {item.status === 'pending' || item.status === 'running' ? confirm ? <div className="dialog-actions"><span>将停止剩余任务。</span><button className="button" onClick={() => setConfirm(false)} disabled={cancel.isPending}>保留实验</button><button className="button danger" onClick={() => cancel.mutate()} disabled={cancel.isPending}>确认取消</button></div> : <button className="button" onClick={() => setConfirm(true)}>取消实验</button> : null}
           {cancel.error ? <p className="error-message" role="alert">{errorMessage(cancel.error)}</p> : null}
@@ -128,10 +139,10 @@ function ExperimentDetailPage({ userId, id }: { userId: number; id: number }) {
       <section className="jobs-section"><div className="jobs-heading"><h2>Job 明细</h2><label className="field">状态<select value={status} onChange={(event) => update('status', event.target.value)}><option value="">全部状态</option>{jobStatuses.map((value) => <option key={value} value={value}>{statusLabels[value]}</option>)}</select></label></div>
         {jobs.isPending ? <p className="panel-message" role="status">正在加载 Job…</p> : null}
         {jobs.isError ? <div className="panel-message"><p className="error-message" role="alert">{errorMessage(jobs.error)}</p><button className="button" onClick={() => void jobs.refetch()}>重试</button></div> : null}
-        {jobs.data?.items.length ? <div className="table-scroll"><table className="experiment-table"><thead><tr><th>样本 / 重复</th><th>状态</th><th>耗时</th><th>HTTP</th><th>评分</th></tr></thead><tbody>{jobs.data.items.map((job) => <tr key={job.job_id}><th scope="row"><button className="text-link" onClick={() => update('job', job.job_id)}>样本 #{job.example_id}</button><small>第 {job.repetition_number} 次</small></th><td>{statusLabels[job.status] ?? job.status}</td><td>{job.duration_ms === null ? '—' : `${job.duration_ms} ms`}</td><td>{job.http_status ?? '—'}</td><td>{job.evaluation_progress.completed} / {job.evaluation_progress.expected}{job.evaluation_progress.errors ? <small>{job.evaluation_progress.errors} 项错误</small> : null}</td></tr>)}</tbody></table></div> : jobs.data ? <p className="panel-message">没有符合此状态的 Job。</p> : null}
+        {jobs.data?.items.length ? <div className="table-scroll"><table className="experiment-table"><thead><tr><th>样本 / 重复</th><th>状态</th><th>耗时</th><th>HTTP</th><th>评分</th></tr></thead><tbody>{jobs.data.items.map((job) => <tr key={job.job_id}><th scope="row"><button className="text-link" onClick={() => update('job', job.job_id)}>样本 #{job.example_id}</button><small>第 {job.repetition_number} 次</small></th><td><span className="run-state" data-status={job.status}>{statusLabels[job.status] ?? job.status}</span></td><td>{job.duration_ms === null ? '—' : `${job.duration_ms} ms`}</td><td>{job.http_status ?? '—'}</td><td>{job.evaluation_progress.completed} / {job.evaluation_progress.expected}{job.evaluation_progress.errors ? <small>{job.evaluation_progress.errors} 项错误</small> : null}</td></tr>)}</tbody></table></div> : jobs.data ? <p className="panel-message">没有符合此状态的 Job。</p> : null}
         {jobs.data ? <div className="list-footer"><nav className="pagination" aria-label="Job 分页"><button className="button button-quiet" disabled={page <= 1} onClick={() => update('page', String(page - 1))}>上一页</button><span>第 {page} / {lastPage} 页</span><button className="button button-quiet" disabled={page >= lastPage} onClick={() => update('page', String(page + 1))}>下一页</button></nav><span>共 {jobs.data.total} 个 Job</span></div> : null}
       </section>
-      {jobId ? <JobDialog userId={userId} experimentId={id} jobId={jobId} running={active(item.status)}
+      {jobId ? <JobDialog key={jobId} userId={userId} experimentId={id} jobId={jobId} running={active(item.status)}
         streamOutput={item.execution_config?.stream_output === true} onClose={() => update('job', '')} /> : null}
       {showSamples ? <DatasetDetail userId={userId} id={item.dataset_id} versionId={item.dataset_version_id} onClose={() => setShowSamples(false)} /> : null}
     </> : null}

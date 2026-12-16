@@ -20,9 +20,13 @@ dependencies = [
     "fastapi>=0.115,<1",
     "uvicorn>=0.30,<1",
     "httpx>=0.28,<1",
+    "httpx2>=2.16,<3",
     "pydantic>=2.9,<3",
+    "jsonschema>=4.26,<5",
+    "referencing>=0.37,<1",
     "pydantic-ai-slim[openai]>=2.68,<3",
     "argon2-cffi>=25.1,<26",
+    "cryptography>=46,<49",
     "anyio>=4.9,<5",
     "websockets>=15,<18",
     "jsonrpcserver>=5.0.9,<6",
@@ -33,8 +37,10 @@ dependencies = [
 test = [
     "aiosqlite>=0.21,<1",
     "fakeredis[lua]>=2.30,<3",
-    "cryptography>=46,<49",
 ]
 
 [tool.setuptools.packages.find]
 include = ["evalforge*"]
+
+[tool.setuptools.package-data]
+"evalforge.server.assistant" = ["skills/evalforge-platform/SKILL.md"]

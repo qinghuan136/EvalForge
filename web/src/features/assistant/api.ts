@@ -13,10 +13,18 @@ export type AssistantAction = {
 export type ApprovalRequired = { revision: string; cards: AssistantAction[] }
 export type DisplayField = { label: string; value: string; sensitive: boolean }
 export type DisplayCard = { id: string; tool_call_id: string; title: string; description: string; fields: DisplayField[] }
+export type AssistantStop = {
+  code: string; message: string; limit_kind?: 'model_requests' | 'tool_calls'; tool_name?: string; write_outcome?: 'unknown'
+}
+export class AssistantStreamError extends ApiError {
+  constructor(readonly stop: AssistantStop) {
+    super(502, stop.code, stop.message)
+  }
+}
 export type Transcript = AssistantSession & {
   conversation: Conversation
   messages: AssistantMessage[]; status: string; actions: AssistantAction[]
-  error: { code: string; message: string } | null
+  error: AssistantStop | null
 }
 export type AssistantTurn = {
   revision: string; status: 'completed' | 'awaiting_approval'
@@ -85,7 +93,10 @@ export async function streamAssistant(request: AssistantStreamRequest, handlers:
   let runId: string | undefined
   try {
     while (true) {
-      const { value, done } = await reader.read()
+      const { value, done } = await reader.read().catch((error: unknown) => {
+        if (signal?.aborted) throw error
+        throw new ApiError(0, 'assistant_stream_interrupted', '连接已断开，请核对会话状态。')
+      })
       buffer += decoder.decode(value, { stream: !done })
       let boundary: RegExpExecArray | null
       while ((boundary = /\r?\n\r?\n/.exec(buffer))) {
@@ -129,9 +140,13 @@ export async function streamAssistant(request: AssistantStreamRequest, handlers:
           handlers.onDisplay(data)
           continue
         }
-        if (event === 'error') throw new ApiError(502,
-          typeof data.code === 'string' ? data.code : 'assistant_failed',
-          typeof data.message === 'string' ? data.message : '助手执行失败')
+        if (event === 'error') throw new AssistantStreamError({
+          code: typeof data.code === 'string' ? data.code : 'assistant_failed',
+          message: typeof data.message === 'string' ? data.message : '助手执行失败',
+          limit_kind: data.limit_kind === 'model_requests' || data.limit_kind === 'tool_calls' ? data.limit_kind : undefined,
+          tool_name: typeof data.tool_name === 'string' ? data.tool_name : undefined,
+          write_outcome: data.write_outcome === 'unknown' ? 'unknown' : undefined,
+        })
         if (event === 'done') {
           if (typeof data.revision !== 'string' || !data.revision
             || (data.status !== 'completed' && data.status !== 'awaiting_approval')) throw new Error('Invalid assistant response')

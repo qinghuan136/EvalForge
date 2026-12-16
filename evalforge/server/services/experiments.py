@@ -18,13 +18,19 @@ from evalforge.db.models import (
 from ..errors import APIError
 from ..runner_connections import RunnerConnections
 from ..schemas.experiments import (
-    MAX_EXPERIMENT_JOBS, EvaluationProgress, ExperimentConfigSave, ExperimentCreate, ExperimentDetail,
-    ExperimentDetailProgress, ExperimentPage, ExperimentProgress, ExperimentRunCreate, ExperimentStatus, ExperimentSummary,
-    JobDetail, JobEvaluationDetail, JobPage, JobStatus, JobSummary, SavedExecutionConfig,
+    MAX_EXPERIMENT_JOBS, EvaluationProgress, ExperimentComparisonSampleDetail, ExperimentComparisonSampleExecution,
+    ExperimentComparisonSampleFilter, ExperimentComparisonSamplePage, ExperimentComparisonSampleSnapshot,
+    ExperimentComparisonSummary, ExperimentConfigSave, ExperimentCreate, ExperimentDetail, ExperimentDetailProgress,
+    ExperimentPage, ExperimentProgress, ExperimentRunCreate, ExperimentStatus, ExperimentSummary, JobDetail,
+    JobEvaluationDetail, JobPage, JobStatus, JobSummary, SavedExecutionConfig,
 )
 from .auth import locked_user
 from .attempts import ACTIVE
 from .datasets import dataset_snapshot, require_owned_dataset
+from .experiment_comparisons import (
+    comparison_example_coverage, comparison_execution_summary, comparison_metrics, comparison_pairs,
+    comparison_sample_page, get_comparison_pair,
+)
 from .experiment_configs import config_values, insert_config, require_config_group, require_runner
 from .experiment_lifecycle import settle_experiment
 
@@ -39,6 +45,13 @@ CONFIG_IDENTITY = selectinload(Experiment.experiment_config).load_only(
 JOB_SUMMARY_COLUMNS = (
     Job.id, Job.job_id, Job.dataset_example_id.label("example_id"), Job.repetition_number,
     Job.status, Job.duration_ms, Job.http_status,
+)
+JOB_EXECUTION_COLUMNS = (
+    *JOB_SUMMARY_COLUMNS, Job.trace_id, Job.output, Job.error, Job.start_time, Job.end_time,
+)
+SAMPLE_SNAPSHOT_COLUMNS = (
+    DatasetExampleRevision.input, DatasetExampleRevision.output.label("reference"),
+    DatasetExampleRevision.metadata_.label("metadata"),
 )
 
 
@@ -77,6 +90,27 @@ def _job_summary(row, evaluator_count: int, completed: int, errors: int) -> dict
                     expected=evaluator_count if row.status == "succeeded" else 0,
                     completed=completed, errors=errors,
                 ))
+
+
+def _job_execution_fields(row, names: list[str], evaluations: list[JobEvaluationDetail]) -> dict:
+    return {
+        **_job_summary(row, len(names), len(evaluations), sum(score.error is not None for score in evaluations)),
+        "trace_id": row.trace_id, "output": (row.output or {}).get("task_output"), "error": row.error,
+        "started_at": row.start_time, "ended_at": row.end_time, "evaluations": evaluations,
+    }
+
+
+async def _job_evaluations(db: AsyncSession, names_by_job: dict[int, list[str]]) -> dict[int, list[JobEvaluationDetail]]:
+    names = {name for job_names in names_by_job.values() for name in job_names}
+    if not names:
+        return {}
+    scores = await db.scalars(select(JobEvaluation).where(
+        JobEvaluation.experiment_run_id.in_(names_by_job), JobEvaluation.name.in_(names),
+    ))
+    by_key = {(score.experiment_run_id, score.name): score for score in scores}
+    return {job_pk: [JobEvaluationDetail.model_validate(by_key[job_pk, name])
+                     for name in job_names if (job_pk, name) in by_key]
+            for job_pk, job_names in names_by_job.items()}
 
 
 class ExperimentService:
@@ -237,7 +271,8 @@ class ExperimentService:
             return await self._list_runs(db, query, page, pagesize)
 
     async def list_runs(self, owner_id: int, page: int, pagesize: int, *, group_id: UUID | None = None,
-                        version: int | None = None, status: ExperimentStatus | None = None) -> ExperimentPage:
+                        version: int | None = None, status: ExperimentStatus | None = None,
+                        dataset_id: int | None = None) -> ExperimentPage:
         query = select(Experiment).where(Experiment.user_id == owner_id)
         if group_id is not None or version is not None:
             query = query.join(Experiment.experiment_config)
@@ -247,6 +282,8 @@ class ExperimentService:
             query = query.where(ExperimentConfig.version == version)
         if status is not None:
             query = query.where(Experiment.status == status)
+        if dataset_id is not None:
+            query = query.where(Experiment.dataset_id == dataset_id)
         async with self.database.transaction() as db:
             if group_id is not None:
                 await require_config_group(db, owner_id, group_id)
@@ -261,6 +298,86 @@ class ExperimentService:
         progress = await self._progress(db, [row.id for row in experiments])
         return ExperimentPage(items=[ExperimentSummary(**_summary_fields(row, progress[row.id]))
                                      for row in experiments], page=page, pagesize=pagesize, total=total)
+
+    async def compare_runs(self, owner_id: int, baseline_run_id: int,
+                           candidate_run_id: int) -> ExperimentComparisonSummary:
+        async with self.database.transaction() as db:
+            baseline, candidate = await self.require_comparison_runs(db, owner_id, baseline_run_id, candidate_run_id)
+            pairs = comparison_pairs(baseline.id, candidate.id)
+            progress = await self._progress(db, [baseline.id, candidate.id])
+            examples = await comparison_example_coverage(db, pairs)
+            executions, succeeded_pairs, duration = await comparison_execution_summary(db, pairs)
+            metrics = await comparison_metrics(db, pairs, baseline.execution_config, candidate.execution_config)
+            return ExperimentComparisonSummary(
+                baseline=ExperimentSummary(**_summary_fields(baseline, progress[baseline.id])),
+                candidate=ExperimentSummary(**_summary_fields(candidate, progress[candidate.id])),
+                examples=examples, executions=executions, succeeded_pairs=succeeded_pairs,
+                duration_ms=duration, metrics=metrics,
+            )
+
+    async def list_comparison_samples(self, owner_id: int, baseline_run_id: int, candidate_run_id: int, *,
+                                      metric_key: str | None, change: ExperimentComparisonSampleFilter,
+                                      page: int, pagesize: int) -> ExperimentComparisonSamplePage:
+        async with self.database.transaction() as db:
+            baseline, candidate = await self.require_comparison_runs(db, owner_id, baseline_run_id, candidate_run_id)
+            return await comparison_sample_page(
+                db, comparison_pairs(baseline.id, candidate.id), baseline.execution_config, candidate.execution_config,
+                metric_key=metric_key, change=change, page=page, pagesize=pagesize,
+            )
+
+    async def get_comparison_sample(self, owner_id: int, baseline_run_id: int, candidate_run_id: int, *,
+                                    example_id: int, repetition_number: int) -> ExperimentComparisonSampleDetail:
+        async with self.database.transaction() as db:
+            baseline, candidate = await self.require_comparison_runs(db, owner_id, baseline_run_id, candidate_run_id)
+            pairs = comparison_pairs(baseline.id, candidate.id, sample_key=(example_id, repetition_number))
+            pair = await get_comparison_pair(db, pairs)
+            if pair is None:
+                raise APIError(404, "comparison_sample_not_found", "两个 Run 均无这次样本执行")
+
+            job_pks = [job_pk for job_pk in (pair.baseline_job_pk, pair.candidate_job_pk) if job_pk is not None]
+            jobs = (await db.execute(select(*JOB_EXECUTION_COLUMNS, Job.experiment_id).where(Job.id.in_(job_pks)))).all()
+            names = {run.id: _evaluator_names(run.execution_config) for run in (baseline, candidate)}
+            evaluations = await _job_evaluations(db, {job.id: names[job.experiment_id]
+                                                       for job in jobs if job.status == "succeeded"})
+            revision_ids = {revision_id for revision_id in (pair.baseline_revision_id, pair.candidate_revision_id)
+                            if revision_id is not None}
+            snapshots = {}
+            if revision_ids:
+                revision = DatasetExampleRevision
+                for row in await db.execute(select(revision.id.label("revision_id"), *SAMPLE_SNAPSHOT_COLUMNS)
+                                            .where(revision.id.in_(revision_ids))):
+                    snapshots[row.revision_id] = ExperimentComparisonSampleSnapshot(**row._mapping)
+            shared = snapshots.get(pair.baseline_revision_id) if pair.alignment == "matched" else None
+            revisions_by_job = {
+                pair.baseline_job_pk: pair.baseline_revision_id, pair.candidate_job_pk: pair.candidate_revision_id,
+            }
+            executions = {job.id: ExperimentComparisonSampleExecution(
+                **_job_execution_fields(job, names[job.experiment_id], evaluations.get(job.id, [])),
+                sample=None if shared is not None else snapshots.get(revisions_by_job[job.id]),
+            ) for job in jobs}
+            return ExperimentComparisonSampleDetail(
+                example_id=example_id, repetition_number=repetition_number, alignment=pair.alignment, shared_sample=shared,
+                baseline=executions.get(pair.baseline_job_pk), candidate=executions.get(pair.candidate_job_pk),
+            )
+
+    @staticmethod
+    async def require_comparison_runs(db: AsyncSession, owner_id: int, baseline_run_id: int,
+                                     candidate_run_id: int) -> tuple[Experiment, Experiment]:
+        if baseline_run_id == candidate_run_id:
+            raise APIError(422, "same_experiment_runs", "请选择两个不同的 Run")
+        rows = await db.scalars(select(Experiment)
+            .options(load_only(*(getattr(Experiment, name) for name in SUMMARY_FIELDS), Experiment.execution_config),
+                     CONFIG_IDENTITY)
+            .where(Experiment.id.in_((baseline_run_id, candidate_run_id)), Experiment.user_id == owner_id))
+        runs = {row.id: row for row in rows}
+        if len(runs) != 2:
+            raise APIError(404, "experiment_not_found", "实验不存在")
+        baseline, candidate = runs[baseline_run_id], runs[candidate_run_id]
+        if baseline.dataset_id != candidate.dataset_id:
+            raise APIError(422, "comparison_dataset_mismatch", "仅支持对比同一数据集的 Run")
+        if baseline.status != "completed" or candidate.status != "completed":
+            raise APIError(409, "comparison_run_not_completed", "仅支持对比已完成的 Run")
+        return baseline, candidate
 
     async def get(self, owner_id: int, experiment_id: int) -> ExperimentDetail:
         async with self.database.transaction() as db:
@@ -314,10 +431,8 @@ class ExperimentService:
         async with self.database.transaction() as db:
             names = _evaluator_names(await _owned_execution_config(db, owner_id, experiment_id))
             snapshot, revision = ExperimentDatasetExample, DatasetExampleRevision
-            row = (await db.execute(select(
-                *JOB_SUMMARY_COLUMNS, Job.trace_id, Job.output, Job.error, Job.start_time, Job.end_time,
-                revision.input, revision.output.label("reference"), revision.metadata_.label("metadata"),
-            ).select_from(Job).join(snapshot, and_(snapshot.experiment_id == Job.experiment_id,
+            row = (await db.execute(select(*JOB_EXECUTION_COLUMNS, *SAMPLE_SNAPSHOT_COLUMNS)
+                .select_from(Job).join(snapshot, and_(snapshot.experiment_id == Job.experiment_id,
                                                   snapshot.dataset_example_id == Job.dataset_example_id))
                 .join(revision, revision.id == snapshot.dataset_example_revision_id)
                 .where(Job.experiment_id == experiment_id, Job.job_id == job_id))).one_or_none()
@@ -325,17 +440,11 @@ class ExperimentService:
                 raise APIError(404, "job_not_found", "Job 不存在")
 
             evaluations = []
-            if names and row.status == "succeeded":
-                scores = (await db.scalars(select(JobEvaluation).where(
-                    JobEvaluation.experiment_run_id == row.id, JobEvaluation.name.in_(names),
-                ))).all()
-                by_name = {score.name: score for score in scores}
-                evaluations = [JobEvaluationDetail.model_validate(by_name[name]) for name in names if name in by_name]
+            if row.status == "succeeded":
+                evaluations = (await _job_evaluations(db, {row.id: names})).get(row.id, [])
             return JobDetail(
-                **_job_summary(row, len(names), len(evaluations), sum(score.error is not None for score in evaluations)),
-                trace_id=row.trace_id, input=row.input, reference=row.reference, metadata=row.metadata,
-                output=(row.output or {}).get("task_output"),
-                error=row.error, started_at=row.start_time, ended_at=row.end_time, evaluations=evaluations,
+                **_job_execution_fields(row, names, evaluations), input=row.input, reference=row.reference,
+                metadata=row.metadata,
             )
 
     async def cancel(self, owner_id: int, auth_version: int, experiment_id: int) -> ExperimentDetail:

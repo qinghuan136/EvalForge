@@ -16,6 +16,7 @@ from .errors import install_handlers
 from .evaluators.snekbox import SnekboxClient
 from .routes.assistant import router as assistant_router
 from .routes.assistant import routed_router as routed_assistant_router
+from .routes.assistant import settings_router as assistant_settings_router
 from .routes.auth import router as auth_router
 from .routes.datasets import router as datasets_router
 from .routes.evaluators import router as evaluators_router
@@ -35,6 +36,9 @@ from .security import Passwords
 from .services.assistant import AssistantService
 from .services.auth import AuthService
 from .services.code_evaluators import CodeEvaluatorService
+from .routes.llm_evaluators import router as llm_evaluators_router, settings_router as judge_models_router
+from .services.judge_models import JudgeModelService
+from .services.llm_evaluators import LLMEvaluatorService
 from .services.datasets import DatasetService
 from .services.runners import RunnerService
 from .services.attempts import AttemptService
@@ -82,7 +86,10 @@ def create_app(settings: ServerSettings | None = None, *, database: Database | N
             app.state.runner_sessions = RunnerSessionManager(
                 connections, attempts, runner_auth=app.state.runner_auth)
             resources.push_async_callback(app.state.runner_sessions.close)
-            scheduler = Scheduler(DispatchService(db), RuntimeLoader(db), EvaluationService(db, app.state.snekbox))
+            app.state.judge_models = JudgeModelService(db, config)
+            app.state.llm_evaluators = LLMEvaluatorService(db, app.state.judge_models)
+            scheduler = Scheduler(DispatchService(db), RuntimeLoader(db),
+                                  EvaluationService(db, app.state.snekbox, app.state.judge_models))
             app.state.scheduler = scheduler
             app.state.runner_sessions.on_ready = scheduler.session_ready
             app.state.runner_sessions.on_closed = scheduler.session_closed
@@ -99,6 +106,7 @@ def create_app(settings: ServerSettings | None = None, *, database: Database | N
                 db, app.state.experiments, config, runners=app.state.runners,
                 datasets=app.state.datasets, traces=app.state.trace_queries,
                 experiment_configs=app.state.experiment_configs, has_ready_runner=scheduler.has_ready_runner,
+                sandbox=app.state.snekbox, code_evaluators=app.state.code_evaluators,
             )
             scheduler.start()
             resources.push_async_callback(scheduler.close)
@@ -110,7 +118,7 @@ def create_app(settings: ServerSettings | None = None, *, database: Database | N
     app.state.configure_runner_rpc = configure_runner_rpc
     install_handlers(app)
     app.add_middleware(CORSMiddleware, allow_origins=list(config.allowed_origins), allow_credentials=True,
-                       allow_methods=["GET", "POST", "PATCH", "DELETE"], allow_headers=["Content-Type", "X-CSRF-Token"])
+                       allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"], allow_headers=["Content-Type", "X-CSRF-Token"])
 
     @app.middleware("http")
     async def no_auth_cache(request: Request, call_next):
@@ -118,6 +126,8 @@ def create_app(settings: ServerSettings | None = None, *, database: Database | N
         path = request.url.path
         if path in ("/api/v1/datasets", "/api/v1/traces", "/api/v1/experiment-runs") or path.startswith((
             "/api/v1/auth/", "/api/v1/runners", "/api/v1/datasets/", "/api/v1/experiments/",
+            "/api/v1/experiment-runs/",
+            "/api/v1/me/settings/",
             "/api/v1/evaluators/", "/api/v1/assistant/", "/api/v1/traces/", "/api/v1/experiment-configs",
         )):
             response.headers["Cache-Control"] = "no-store"
@@ -125,9 +135,12 @@ def create_app(settings: ServerSettings | None = None, *, database: Database | N
 
     app.include_router(auth_router)
     app.include_router(assistant_router)
+    app.include_router(assistant_settings_router)
+    app.include_router(judge_models_router)
     app.include_router(routed_assistant_router)
     app.include_router(datasets_router)
     app.include_router(evaluators_router)
+    app.include_router(llm_evaluators_router)
     app.include_router(experiments_router)
     app.include_router(experiment_configs_router)
     app.include_router(internal_routing_router)

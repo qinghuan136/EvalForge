@@ -1,4 +1,4 @@
-"""浏览器数据集导入和查询接口。"""
+"""浏览器数据集、样本和版本接口。"""
 
 from collections.abc import AsyncGenerator
 
@@ -15,10 +15,13 @@ from ..dependencies import Authenticated, SessionContext, current_user, require_
 from ..errors import APIError
 from ..schemas.common import MAX_DB_ID
 from ..schemas.datasets import (
-    MAX_CSV_COLUMNS, MAX_DATASET_UPLOAD_BYTES, DatasetDetail, DatasetExamplePage,
-    DatasetImportOptions, DatasetImportResult, DatasetPage,
+    MAX_CSV_COLUMNS, MAX_DATASET_UPLOAD_BYTES, DatasetAppendResult, DatasetCreate, DatasetDetail,
+    DatasetExampleFromJob, DatasetExamplePage, DatasetExampleRevisionResult, DatasetExamplesAppend,
+    DatasetExampleUpdate, DatasetImportOptions, DatasetImportResult, DatasetPage, DatasetUpdate, DatasetVersionPage,
 )
 from ..services.datasets import DatasetService
+from ..services.experiments import ExperimentService
+from .experiments import experiment_service
 
 router = APIRouter(prefix="/api/v1/datasets", tags=["datasets"])
 
@@ -88,11 +91,35 @@ async def list_datasets(page: int = Query(default=1, ge=1, le=MAX_DB_ID),
     return await service.list_datasets(identity.user.id, page, pagesize)
 
 
+@router.post("", status_code=201, response_model=DatasetDetail)
+async def create_dataset(data: DatasetCreate, identity: Authenticated = Depends(current_user),
+                         _csrf: SessionContext = Depends(require_csrf),
+                         service: DatasetService = Depends(dataset_service)):
+    return await service.create(identity.user.id, identity.session.auth_version, data)
+
+
 @router.get("/{dataset_id}", response_model=DatasetDetail)
 async def get_dataset(dataset_id: int = Path(ge=1, le=MAX_DB_ID),
                       identity: Authenticated = Depends(current_user),
                       service: DatasetService = Depends(dataset_service)):
     return await service.get(identity.user.id, dataset_id)
+
+
+@router.patch("/{dataset_id}", response_model=DatasetDetail)
+async def update_dataset(data: DatasetUpdate, dataset_id: int = Path(ge=1, le=MAX_DB_ID),
+                         identity: Authenticated = Depends(current_user),
+                         _csrf: SessionContext = Depends(require_csrf),
+                         service: DatasetService = Depends(dataset_service)):
+    return await service.update_dataset(identity.user.id, identity.session.auth_version, dataset_id, data)
+
+
+@router.get("/{dataset_id}/versions", response_model=DatasetVersionPage)
+async def list_dataset_versions(dataset_id: int = Path(ge=1, le=MAX_DB_ID),
+                                page: int = Query(default=1, ge=1, le=MAX_DB_ID),
+                                pagesize: int = Query(default=20, ge=1, le=100),
+                                identity: Authenticated = Depends(current_user),
+                                service: DatasetService = Depends(dataset_service)):
+    return await service.list_versions(identity.user.id, dataset_id, page, pagesize)
 
 
 @router.get("/{dataset_id}/examples", response_model=DatasetExamplePage)
@@ -103,6 +130,42 @@ async def list_dataset_examples(dataset_id: int = Path(ge=1, le=MAX_DB_ID),
                                 identity: Authenticated = Depends(current_user),
                                 service: DatasetService = Depends(dataset_service)):
     return await service.list_examples(identity.user.id, dataset_id, version_id, page, pagesize)
+
+
+@router.post("/{dataset_id}/examples", status_code=201, response_model=DatasetAppendResult)
+async def append_dataset_examples(data: DatasetExamplesAppend, dataset_id: int = Path(ge=1, le=MAX_DB_ID),
+                                  identity: Authenticated = Depends(current_user),
+                                  _csrf: SessionContext = Depends(require_csrf),
+                                  service: DatasetService = Depends(dataset_service)):
+    return await service.append_submitted_examples(identity.user.id, identity.session.auth_version, dataset_id, data)
+
+
+@router.patch("/{dataset_id}/examples/{example_id}", response_model=DatasetExampleRevisionResult)
+async def update_dataset_example(data: DatasetExampleUpdate, dataset_id: int = Path(ge=1, le=MAX_DB_ID),
+                                 example_id: int = Path(ge=1, le=MAX_DB_ID),
+                                 identity: Authenticated = Depends(current_user),
+                                 _csrf: SessionContext = Depends(require_csrf),
+                                 service: DatasetService = Depends(dataset_service)):
+    return await service.revise_example(identity.user.id, identity.session.auth_version, dataset_id, example_id, data)
+
+
+@router.delete("/{dataset_id}/examples/{example_id}", response_model=DatasetExampleRevisionResult)
+async def delete_dataset_example(dataset_id: int = Path(ge=1, le=MAX_DB_ID),
+                                 example_id: int = Path(ge=1, le=MAX_DB_ID),
+                                 identity: Authenticated = Depends(current_user),
+                                 _csrf: SessionContext = Depends(require_csrf),
+                                 service: DatasetService = Depends(dataset_service)):
+    return await service.revise_example(identity.user.id, identity.session.auth_version, dataset_id, example_id, None)
+
+
+@router.post("/{dataset_id}/examples/from-job", status_code=201, response_model=DatasetAppendResult)
+async def append_dataset_example_from_job(data: DatasetExampleFromJob, dataset_id: int = Path(ge=1, le=MAX_DB_ID),
+                                          identity: Authenticated = Depends(current_user),
+                                          _csrf: SessionContext = Depends(require_csrf),
+                                          service: DatasetService = Depends(dataset_service),
+                                          experiments: ExperimentService = Depends(experiment_service)):
+    job = await experiments.get_job(identity.user.id, data.experiment_id, data.job_id)
+    return await service.append_example_from_job(identity.user.id, identity.session.auth_version, dataset_id, data, job)
 
 
 @router.post("/import", status_code=201, response_model=DatasetImportResult, openapi_extra={

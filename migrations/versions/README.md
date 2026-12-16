@@ -12,3 +12,7 @@
 `20261123_code_evaluators` 将 Python 评分器合并到 `evaluators`，新增草稿列。旧源码版本按各评分器的行 ID 顺序编号，保留版本行 ID、源码、发布时间。旧 CODE 记录须已有所有者，否则升级中止。旧子表的语言、映射和沙箱配置随子表移除，回退使用升级前的备份。
 
 `20261123_code_evaluator_archive` 新增可空的 `evaluators.archived_at`，已有评分器默认为未归档。
+
+`20261130_assistant_settings` 新增 `user_assistant_settings`，每个用户可保存一份评测助手配置。已有用户首次保存个人配置时创建记录。
+
+`20261201_llm_evaluator_storage` 将现有助手配置、API Key 密文和时间戳迁入 `user_settings` 的 `assistant/default` 记录，并扩展 `llm_evaluators` 的草稿字段，新增 `llm_evaluator_versions`。旧 LLM 记录的 Prompt 引用保留，新建评分器要求有所有者。发布版本保存 Prompt、输入变量和评分规则，并引用可原地编辑的 `judge_model` 配置。实际使用的模型可随评分结果写入 `experiment_run_annotations.metadata.judge.model_name`。存在旧版无法表达的新配置、草稿或发布版本时，降级会中止以保留这些数据。

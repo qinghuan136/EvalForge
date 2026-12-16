@@ -6,7 +6,15 @@
 
 已有核心表且由仓库 Alembic 管理的数据库，启动新版本前执行 `python -m alembic upgrade head`，至少应用 `20261118_conversation_store`。自管迁移链需先接入对应迁移。应用启动时不自动建表。
 
-全新开发库可运行 `Base.metadata.create_all` 创建当前结构，再执行 `python -m alembic stamp head`。配置 `EVALFORGE_ASSISTANT_MODELS`、`EVALFORGE_ASSISTANT_API_KEY`，可选 `EVALFORGE_ASSISTANT_BASE_URL`。默认模型等待 90 秒，执行租约 180 秒，每 60 秒续租。正常完成或暂停后立即释放租约；实例崩溃时，最多约 180 秒后可识别过期状态。配置见 `.env.example`。
+全新开发库可运行 `Base.metadata.create_all` 创建当前结构，再执行 `python -m alembic stamp head`。配置 `EVALFORGE_ASSISTANT_MODELS`、`EVALFORGE_ASSISTANT_API_KEY`，可选 `EVALFORGE_ASSISTANT_BASE_URL`。每次 Agent 执行默认共用 300 秒，审批恢复时重新计时。执行租约为 180 秒，每 60 秒续租，完成或暂停时释放。实例崩溃后，租约最长约 180 秒过期。配置见 `.env.example`。
+
+普通只读工具单次执行上限为 5 秒，`TRACE_get_trace_detail` 为 10 秒，`EVALUATOR_run_unit_tests` 和 `EVALUATOR_test_code_evaluator` 为 20 秒。工具达到自己的时限后，PydanticAI 将超时作为 `ModelRetry` 交给模型处理。已批准的写工具由整轮时限约束，执行中断后按已有流程核对写入结果。Nginx 助手路由允许上游静默 330 秒。调整后端整轮时限时，同步检查代理读超时。
+
+## 个人模型配置
+
+个人模型保存到 `user_settings` 中的 `assistant/default` 配置。共享同一数据库的云端实例必须配置相同的 `EVALFORGE_ASSISTANT_SETTINGS_KEY`。该值为 Fernet Key，可用 `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"` 生成并保存到部署环境。平台模型继续通过既有环境变量配置。
+
+个人模型默认允许访问公网 HTTPS 地址。部署方可用 `EVALFORGE_ASSISTANT_TRUSTED_MODEL_ORIGINS` 设置可信私网或 HTTP 模型服务，填逗号分隔的精确 Origin，例如 `http://internal-model:8000`。个人模型请求直接访问经校验的地址，并禁用代理环境变量和重定向。[个人设置接口](api/接口文档.md#个人设置)
 
 ## 接口
 
@@ -35,7 +43,9 @@
 }
 ```
 
-`model_name`、`page_context` 可以省略。页面上下文支持 experiment、job、dataset、runner，后端校验资源归属和父子关系。模型看到页面引用和工具查询结果，用户原始文本、页面上下文和数据来源保存在消息的 `metadata.evalforge`。
+`model_name`、`page_context` 可以省略。页面上下文支持 experiment、job、dataset、runner、run_comparison 和 run_comparison_sample，后端校验资源归属和关系。模型看到页面引用和工具查询结果，用户原始文本、本轮有效页面上下文和数据来源保存在消息的 `metadata.evalforge`。
+
+结构合法但资源不可访问时，后端尝试保留已经校验通过的上级对象。Job 可降级到所属 Run，数据集版本可降级到数据集，对比样本可降级到仍可比较的两个 Run。上级对象也不可用时，本轮使用空上下文继续回答。评分项已失效时，去掉该评分项及依赖它的筛选。后端在本轮模型指令里附上 `page_context_resolution`，包含 `fallback` 或 `unavailable` 状态、原始引用类型和有效引用，并在消息内部元数据里保存降级状态和原始引用类型。请求格式错误、登录失效和数据库异常沿用对应的错误响应。
 
 审批请求示例
 
@@ -153,6 +163,8 @@ flowchart TD
 | Job 详情 | `{type:"job", experiment_id, job_id}` |
 | Dataset 详情 / 实验版本样本 | `{type:"dataset", id, version_id}`，使用当前展示的版本 |
 | Runner 详情 / 创建成功 | `{type:"runner", id}`，显示 Runner 名 |
+| 对比页 | `{type:"run_comparison", baseline_run_id, candidate_run_id, metric_key?, change?}`，只选好基线时登记该 Run |
+| 对比样本弹窗 | `{type:"run_comparison_sample", baseline_run_id, candidate_run_id, example_id, repetition_number, metric_key?, change?}` |
 | 普通列表 | 无具体对象，仍可对话 |
 
 登记按 location.key 隔离；详情优先于页面，同级后打开的详情优先，更新名称不改变优先顺序。详情卸载即注销，恢复底层页面；路由变化过滤旧登记。只传对象引用，服务端继续校验资源归属。
@@ -160,6 +172,23 @@ flowchart TD
 `useAssistantLayer` 维护稳定的 Portal 容器。入口与面板通过 manual Popover 进入浏览器 top layer；打开原生 `dialog.showModal()` 时，容器移入当前模态框再显示，避免弹窗外 inert 状态使助手不可点击。关闭详情时移回底层，React 子树不重建。`Dialog` 打开/关闭时只发层级变更通知，助手自行处理；不是通过提高 z-index 绕过模态限制。面板中按 Escape 只收起助手，资源弹窗保留。
 
 旧顶部入口和各详情的 `AskAssistantButton` 已移除，原 `AssistantDialog` 已由面板替换。相关实现位于 `web/src/features/assistant/` 的 `AssistantPageContext.tsx`、`AssistantPanel.tsx`、`useAssistantLayout.ts`、`useAssistantLayer.ts`。
+
+## 用 Runner 评测助手
+
+从仓库根目录运行以下命令。导入脚本的地址指向保存评测 Run 的云端，适配器的地址指向被测助手所在的测试云端。默认账号是 `qinghuan`，密码由命令提示输入或通过 `EVALFORGE_EVAL_PASSWORD` 提供。如果云端使用独立前端域名，将 `--origin` 设为云端允许的浏览器来源。
+
+```powershell
+.\.venv\Scripts\python.exe -m examples.import_assistant_eval --base-url http://127.0.0.1:8000
+.\.venv\Scripts\python.exe -m examples.assistant_eval_adapter --base-url http://127.0.0.1:8000
+```
+
+- 导入脚本读取 `examples/assistant_eval_cases.json`。相同题集内容的同名数据集会复用已有版本。也可以加 `--output assistant-eval.jsonl` 导出文件。
+- 适配器默认监听 `127.0.0.1:8091`。在实际在线 Runner 的 `targets` 增加 `"assistant-eval": {"url": "http://127.0.0.1:8091/evaluate"}`。实验配置选这个目标，`stream_output=false`，Runner 超时设为大于适配器的 `--timeout`（默认 900 秒）。适配器内部消费助手 SSE。
+- 被测环境需要合成业务数据和可用助手模型。换库时，可以将 `examples.seed_assistant_eval` 输出的 JSON 通过 `--fixture-result` 传给适配器。`--model` 可指定该账号已配置的待测模型。
+- 写入题与代码题使用带试次后缀的临时数据集、Runner 或评分器；这些资源供核对结果，保留在被测库里。审批只会批准题目指定且参数匹配的操作。Runner 凭证只记录展示事件计数。
+- Job 输出包含答复、工具证据、审批记录和状态变更；题集参考答案保存在数据集的参考输出里。`ERR-04` 依赖服务端工具故障注入，适配器会把这题标记为 `unsupported`。
+
+也可以用 `python -m examples.run_assistant_eval --cases READ-03 DIAG-03 WRITE-02 --repetitions 1` 启动冒烟 Run。脚本启动专用本地 Runner 和适配器，发布或复用可核验条件评分器，将逐题结果导出到 `results/`。省略 `--cases` 时选择 29 道可执行题，默认重复 3 次。`--parallel-runs N` 将题目分到 N 个本地 Runner，每道题的重复执行留在同一个 Run。需要复核答复内容的试次标记为 `review`，模型服务调用失败标记为 `provider_error`。已完成的 Run 可用 `--report-run-id` 后跟一个或多个 Run ID 导出。
 
 ## 功能验收（2026-11-19）
 

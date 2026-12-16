@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { privateKey } from '../../app/queryClient'
 import { ApiError, errorMessage } from '../../lib/api'
-import { createAssistantSession, getAssistantSession, getAssistantSessions, streamAssistant } from './api'
+import { AssistantStreamError, createAssistantSession, getAssistantSession, getAssistantSessions, streamAssistant } from './api'
 import type { ApprovalRequired, DisplayCard, Transcript } from './api'
 import { conversationItems } from './conversation'
 import type { LiveContent } from './conversation'
@@ -12,7 +12,7 @@ import type { PageContext } from './pageContext'
 type Input = { type: 'message'; message: string } | { type: 'decision'; decisions: Record<string, boolean> }
 type LiveTurn = LiveContent & {
   conversationId: string; baseRevision: string; text: string; approval?: ApprovalRequired
-  phase: 'streaming' | 'refreshing' | 'sync_failed' | 'failed'; savedRevision?: string; syncError?: string
+  phase: 'streaming' | 'refreshing' | 'sync_failed' | 'failed'; savedRevision?: string; syncError?: string; connectionLost?: boolean
 }
 
 /** Owned by the workspace controller; hiding its view does not stop the request. */
@@ -103,9 +103,10 @@ export function useAssistantConversation(userId: number, open: boolean, pageCont
       void client.invalidateQueries({ queryKey: [...privateKey, userId],
         predicate: (query) => query.queryKey[2] !== 'assistant-session' })
     },
-    onError: async (_, { controller }) => {
+    onError: async (error, { controller }) => {
       if (controller.signal.aborted) return
-      setLive((previous) => previous && { ...previous, phase: 'failed', approval: undefined })
+      const connectionLost = error instanceof ApiError && error.code === 'assistant_stream_interrupted'
+      setLive((previous) => previous && { ...previous, phase: 'failed', approval: undefined, connectionLost })
       await client.invalidateQueries({ queryKey: [...privateKey, userId, 'assistant-session'] })
     },
     onSettled: (_, __, { controller }) => {
@@ -117,15 +118,25 @@ export function useAssistantConversation(userId: number, open: boolean, pageCont
   // A newer saved revision replaces the preview, including its optimistic user message.
   const showLive = currentLive !== undefined && transcript.data?.revision === currentLive.baseRevision
   const unreconciled = showLive && currentLive.savedRevision !== undefined
+  const streamedStop = send.error instanceof AssistantStreamError ? send.error.stop : undefined
+  const storedStop = transcript.data?.error
+  const writeUnknown = streamedStop?.write_outcome === 'unknown' || storedStop?.write_outcome === 'unknown'
+    || storedStop?.code === 'assistant_execution_uncertain'
+  const stop = send.isPending ? undefined : streamedStop ?? storedStop
+  const connectionLost = !!currentLive?.connectionLost && showLive && !storedStop
+  const checkingConnection = connectionLost && (transcript.isFetching || transcript.data?.status === 'running')
+  const needsRefresh = connectionLost && transcript.isError
   const approval = showLive ? currentLive.approval : undefined
-  const actions = approval?.cards ?? (transcript.data?.status === 'awaiting_approval' ? transcript.data.actions : [])
-  const blocked = unreconciled || actions.length > 0 || ['awaiting_approval', 'unavailable', 'running'].includes(transcript.data?.status ?? '')
-    || ['assistant_execution_uncertain', 'assistant_legacy_read_only'].includes(transcript.data?.error?.code ?? '')
+  const actions = writeUnknown ? [] : approval?.cards ?? (transcript.data?.status === 'awaiting_approval' ? transcript.data.actions : [])
+  const blocked = unreconciled || writeUnknown || checkingConnection || needsRefresh || actions.length > 0
+    || ['awaiting_approval', 'unavailable', 'running'].includes(transcript.data?.status ?? '') || storedStop?.code === 'assistant_legacy_read_only'
   const events = showLive ? currentLive.events : undefined
   const message = showLive ? currentLive.message : undefined
   const context = showLive ? currentLive.pageContext : undefined
+  const stopped = !!stop && (transcript.data?.status !== 'running' || !!streamedStop)
   const items = useMemo(() => conversationItems(transcript.data?.conversation,
-    events ? { events, message, pageContext: context } : undefined), [transcript.data?.conversation, events, message, context])
+    events ? { events, message, pageContext: context } : undefined, { stopped, writeUnknown }),
+    [transcript.data?.conversation, events, message, context, stopped, writeUnknown])
 
   function selectSession(id?: string) {
     if (inFlight.current) return
@@ -135,7 +146,8 @@ export function useAssistantConversation(userId: number, open: boolean, pageCont
     send.reset()
   }
   function submit(input: Input) {
-    if (inFlight.current || send.isPending || unreconciled || (sessionId !== undefined && !transcript.data)) return
+    if (inFlight.current || send.isPending || unreconciled || writeUnknown || checkingConnection || needsRefresh ||
+      (sessionId !== undefined && !transcript.data)) return
     if (input.type === 'message' && (!model || blocked || !input.message.trim())) return
     if (input.type === 'decision' && (transcript.data?.status !== 'awaiting_approval' || !actions.length)) return
     const controller = new AbortController()
@@ -149,7 +161,8 @@ export function useAssistantConversation(userId: number, open: boolean, pageCont
     items, preview: showLive ? currentLive.text : '', previewFailed: showLive && currentLive.phase === 'failed',
     actions, approvalRevision: approval?.revision ?? transcript.data?.revision,
     displays: displays.filter((item) => item.conversationId === sessionId).map((item) => item.card),
-    busy: send.isPending, blocked, error: send.isError ? send.error : undefined,
+    busy: send.isPending, blocked, stop, writeUnknown, connectionLost, checkingConnection,
+    error: send.isError && !streamedStop && !currentLive?.connectionLost ? send.error : undefined,
     syncError: unreconciled && currentLive.phase === 'sync_failed' ? currentLive.syncError : undefined,
     submitMessage: () => submit({ type: 'message', message: draft.trim() }),
     submitDecisions: (decisions: Record<string, boolean>) => submit({ type: 'decision', decisions }),

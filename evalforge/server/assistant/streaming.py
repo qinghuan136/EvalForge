@@ -75,7 +75,7 @@ async def stream_events(service: AssistantService, turn: AssistantTurn) -> Async
         try:
             result = await service.execute_chat(turn, emit, display, emit_event)
         except APIError as exc:
-            await queue.put(("error", {"code": exc.code, "message": exc.message}))
+            await queue.put(("error", exc.payload()))
         except SQLAlchemyError as exc:
             logger.warning("Assistant stream storage failed conversation_id=%s error_type=%s",
                            turn.session_id, type(exc).__name__)

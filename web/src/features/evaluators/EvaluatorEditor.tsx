@@ -136,7 +136,7 @@ function EditorWorkspace({ userId, item }: { userId: number; item: CodeEvaluator
     <div className={archived ? undefined : 'evaluator-editor-grid'}>
       <section className="evaluator-pane">
         <h2>evaluator.py</h2>
-        <CodeMirror key={archived ? 'archived' : 'draft'} className="evaluator-codemirror"
+        <CodeMirror theme="dark" key={archived ? 'archived' : 'draft'} className="evaluator-codemirror"
           value={archived ? item.draft_source_code ?? '' : source} extensions={pythonEditor}
           onChange={archived ? undefined : setSource} height="450px" readOnly={archived || busy} editable={!archived} />
       </section>
@@ -147,7 +147,7 @@ function EditorWorkspace({ userId, item }: { userId: number; item: CodeEvaluator
             <button className="button" disabled={!validSource || preview.isPending}
               onClick={runPreview}>{preview.isPending ? '试跑中…' : '试跑'}</button>
           </div>
-          <CodeMirror className="evaluator-codemirror" value={contextText} extensions={contextEditor} height="225px"
+          <CodeMirror theme="dark" className="evaluator-codemirror" value={contextText} extensions={contextEditor} height="225px"
             onChange={(text) => { setContextText(text); setPreviewInputError('') }} />
           {previewInputError && <p className="error-message" role="alert">{previewInputError}</p>}
         </section>
@@ -239,7 +239,7 @@ function VersionHistory({ userId, id, onClose }: { userId: number; id: number; o
         <button className="button" onClick={() => void selected.refetch()}>重试</button></p>}
       {selected.data && <section className="evaluator-pane">
         <h2>v{selected.data.version_number} · 只读</h2>
-        <CodeMirror className="evaluator-codemirror" value={selected.data.source_code} extensions={historyEditor}
+        <CodeMirror theme="dark" className="evaluator-codemirror" value={selected.data.source_code} extensions={historyEditor}
           height="270px" readOnly editable={false} />
       </section>}
     </div>

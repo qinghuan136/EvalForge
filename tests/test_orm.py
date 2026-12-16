@@ -16,7 +16,7 @@ from evalforge.db.models import (
     Base, BuiltinEvaluator, CodeEvaluator, CodeEvaluatorVersion, Dataset,
     DatasetExample, DatasetExampleRevision, DatasetVersion,
     Evaluator, Experiment, ExperimentConfig, ExperimentDatasetExample, Job,
-    JobEvaluation, LLMEvaluator, Runner, Span, Trace, User,
+    JobEvaluation, LLMEvaluator, LLMEvaluatorVersion, Runner, Span, Trace, User, UserSetting,
 )
 from evalforge.models import Dataset as InMemoryDataset, Example
 
@@ -48,9 +48,11 @@ class SchemaContractTests(unittest.TestCase):
                     ("assistant_conversation_entries", "parent_id"): "RESTRICT",
                     ("assistant_conversation_records", "head_id"): "RESTRICT",
                     ("assistant_conversation_records", "forked_at"): "RESTRICT",
+                    ("llm_evaluators", "draft_model_setting_id"): "RESTRICT",
+                    ("llm_evaluator_versions", "model_setting_id"): "RESTRICT",
                 }.get((table.name, foreign_key.parent.name), "CASCADE")
                 self.assertEqual(foreign_key.ondelete, expected)
-        self.assertEqual(len(Base.metadata.sorted_tables), 24)
+        self.assertEqual(len(Base.metadata.sorted_tables), 26)
         for name in ("prompts", "projects", "sandbox_configs", "languages", "code_evaluators"):
             self.assertNotIn(name, Base.metadata.tables)
         self.assertEqual(Dataset.__table__.c.user_id.info["deferred_foreign_key"]["target"], "users.id")
@@ -264,7 +266,7 @@ class PersistenceTests(unittest.TestCase):
             draft = "def evaluate(context): return {'score': 0}"
             code = CodeEvaluator(name="code-match", user_id=owner.id, draft_source_code=draft)
             code.versions.append(CodeEvaluatorVersion(version_number=1, source_code=first_source))
-            llm = LLMEvaluator(name="llm-match", prompt_id=1, output_configs=[])
+            llm = LLMEvaluator(name="llm-match", user_id=owner.id)
             builtin = BuiltinEvaluator(name="builtin-match", key="exact", input_schema={}, output_configs=[])
             session.add_all([code, llm, builtin])
             session.flush()
@@ -295,13 +297,47 @@ class PersistenceTests(unittest.TestCase):
             session.flush()
             with self.assertRaises(IntegrityError), session.begin_nested():
                 session.add(CodeEvaluator(name="no-owner"))
+            with self.assertRaises(IntegrityError), session.begin_nested():
+                session.add(LLMEvaluator(name="llm-without-owner"))
             code = CodeEvaluator(name="code", user_id=owner.id)
             session.add(code)
             session.flush()
             evaluator_id = code.id
         with self.engine.begin() as connection:
             with self.assertRaises(IntegrityError):
-                connection.execute(text("INSERT INTO llm_evaluators(id,kind,prompt_id,output_configs) VALUES (:id,'LLM',1,'[]')"), {"id": evaluator_id})
+                connection.execute(text("INSERT INTO llm_evaluators(id,kind) VALUES (:id,'LLM')"), {"id": evaluator_id})
+
+    def test_llm_release_keeps_prompt_and_points_to_editable_model_setting(self):
+        with Session(self.engine) as session, session.begin():
+            owner = User(username="alice", password_hash="test")
+            session.add(owner)
+            session.flush()
+            assistant = UserSetting(user_id=owner.id, type="assistant", setting_key="default",
+                                    config={"model_name": "assistant"})
+            judge = UserSetting(user_id=owner.id, type="judge_model", setting_key="default",
+                                config={"model_name": "judge-a"}, api_key_ciphertext=b"ciphertext")
+            session.add_all([assistant, judge])
+            session.flush()
+            with self.assertRaises(IntegrityError), session.begin_nested():
+                session.add(UserSetting(user_id=owner.id, type="judge_model", setting_key="default", config={}))
+            evaluator = LLMEvaluator(name="llm", user_id=owner.id, draft_model_setting_id=judge.id, draft_prompt="Judge A")
+            evaluator.versions.append(LLMEvaluatorVersion(version_number=1, model_setting_id=judge.id,
+                                                          prompt=evaluator.draft_prompt, input_variables=[],
+                                                          output_configs=[]))
+            session.add(evaluator)
+            session.flush()
+            judge.config = {"model_name": "judge-b"}
+            evaluator.draft_prompt = "Judge B"
+            version_id, setting_id = evaluator.versions[0].id, judge.id
+
+        with Session(self.engine) as session:
+            version = session.get(LLMEvaluatorVersion, version_id)
+            self.assertEqual(version.prompt, "Judge A")
+            self.assertEqual(version.evaluator.draft_prompt, "Judge B")
+            self.assertEqual(version.model_setting_id, setting_id)
+            self.assertEqual(session.get(UserSetting, setting_id).config["model_name"], "judge-b")
+            with self.assertRaises(IntegrityError), session.begin_nested():
+                session.delete(session.get(UserSetting, setting_id))
 
     def test_runs_pin_a_config_version_and_allow_reuse(self):
         with Session(self.engine) as session, session.begin():

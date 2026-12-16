@@ -4,13 +4,16 @@ from datetime import datetime, timezone
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AfterValidator, Field, JsonValue, StrictBool, field_validator, model_validator
+from pydantic import (
+    AfterValidator, AliasChoices, AliasPath, Field, JsonValue, StrictBool, field_validator, model_serializer, model_validator,
+)
 from pydantic.json_schema import SkipJsonSchema
 from typing_extensions import Required, TypedDict
 
 from .auth import Schema
 from .common import PositiveDbId, StoredText, validate_database_json
 from .evaluators import ExperimentEvaluatorConfig, ExperimentEvaluatorSnapshot
+from .llm_evaluators import JudgeModelUsed
 
 ExperimentStatus = Literal["pending", "running", "cancelling", "completed", "failed", "cancelled"]
 JobStatus = Literal["queued", "assigned", "running", "succeeded", "failed", "cancelled", "unknown"]
@@ -197,6 +200,96 @@ class ExperimentPage(Schema):
     total: int
 
 
+class ExperimentComparisonCoverage(Schema):
+    matched: int = Field(description="两侧都有记录且样本修订一致。")
+    revision_changed: int
+    revision_unknown: int
+    baseline_only: int
+    candidate_only: int
+
+
+class ExperimentComparisonValues(Schema):
+    baseline_value: float | None = None
+    candidate_value: float | None = None
+    delta: float | None = None
+    valid_pairs: int = 0
+
+
+ExperimentComparisonMetricReason = Literal[
+    "baseline_missing", "candidate_missing", "different_evaluator", "different_configuration",
+]
+
+
+class ExperimentComparisonMetric(ExperimentComparisonValues):
+    metric_key: str
+    reason: ExperimentComparisonMetricReason | None = None
+    value_kind: Literal["pass_rate", "mean_score"] | None = Field(
+        default=None, description="pass_rate 是 0 到 1 的比例，差值为两侧比例相减。",
+    )
+    optimization_direction: Literal["MAXIMIZE", "MINIMIZE"] | None = None
+    missing_pairs: int = 0
+    error_pairs: int = 0
+    improved_pairs: int | None = None
+    regressed_pairs: int | None = None
+    unchanged_pairs: int | None = None
+
+
+class ExperimentComparisonSummary(Schema):
+    baseline: ExperimentSummary
+    candidate: ExperimentSummary
+    examples: ExperimentComparisonCoverage
+    executions: ExperimentComparisonCoverage
+    # 两侧成功且样本修订一致的执行对，是耗时和评分统计的共同起点。
+    succeeded_pairs: int
+    duration_ms: ExperimentComparisonValues
+    metrics: list[ExperimentComparisonMetric]
+
+
+ExperimentComparisonAlignment = Literal[
+    "matched", "revision_changed", "revision_unknown", "baseline_only", "candidate_only",
+]
+ExperimentComparisonScoreChange = Literal[
+    "improved", "regressed", "unchanged", "score_changed", "evaluation_error", "missing_score", "incomparable",
+]
+ExperimentComparisonSampleChange = Literal[
+    ExperimentComparisonAlignment, ExperimentComparisonScoreChange, "execution_error",
+]
+ExperimentComparisonSampleFilter = Literal[ExperimentComparisonSampleChange, "all"]
+
+
+class ExperimentComparisonSampleScore(Schema):
+    status: Literal["scored", "missing", "error"]
+    score: float | None
+    label: str | None
+
+
+class ExperimentComparisonSamplePreview(Schema):
+    revision_id: int | None
+    input_preview: str | None
+    status: JobStatus
+    duration_ms: float | None
+    evaluation: ExperimentComparisonSampleScore | None
+
+
+class ExperimentComparisonSample(Schema):
+    example_id: int
+    repetition_number: int
+    alignment: ExperimentComparisonAlignment
+    change: ExperimentComparisonSampleChange
+    baseline: ExperimentComparisonSamplePreview | None
+    candidate: ExperimentComparisonSamplePreview | None
+    delta: float | None
+
+
+class ExperimentComparisonSamplePage(Schema):
+    items: list[ExperimentComparisonSample]
+    page: int
+    pagesize: int
+    total: int
+    metric_key: str | None
+    metric_reason: ExperimentComparisonMetricReason | None
+
+
 class JobSummary(Schema):
     job_id: str
     example_id: int
@@ -218,13 +311,18 @@ class JobEvaluationDetail(Schema):
     label: str | None
     explanation: str | None
     error: str | None
+    judge: JudgeModelUsed | None = Field(default=None, validation_alias=AliasChoices("judge", AliasPath("metadata_", "judge")))
+
+    @model_serializer(mode="wrap")
+    def omit_absent_judge(self, serializer):
+        data = serializer(self)
+        if self.judge is None:
+            data.pop("judge", None)
+        return data
 
 
-class JobDetail(JobSummary):
+class JobExecutionDetail(JobSummary):
     trace_id: str | None
-    input: dict[str, JsonValue]
-    reference: dict[str, JsonValue]
-    metadata: dict[str, JsonValue]
     output: JsonValue
     error: JobError | None
     started_at: datetime | None
@@ -237,6 +335,32 @@ class JobDetail(JobSummary):
         if value is None:
             return None
         return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+class JobDetail(JobExecutionDetail):
+    input: dict[str, JsonValue]
+    reference: dict[str, JsonValue]
+    metadata: dict[str, JsonValue]
+
+
+class ExperimentComparisonSampleSnapshot(Schema):
+    revision_id: int
+    input: dict[str, JsonValue]
+    reference: dict[str, JsonValue]
+    metadata: dict[str, JsonValue]
+
+
+class ExperimentComparisonSampleExecution(JobExecutionDetail):
+    sample: ExperimentComparisonSampleSnapshot | None
+
+
+class ExperimentComparisonSampleDetail(Schema):
+    example_id: int
+    repetition_number: int
+    alignment: ExperimentComparisonAlignment
+    shared_sample: ExperimentComparisonSampleSnapshot | None
+    baseline: ExperimentComparisonSampleExecution | None
+    candidate: ExperimentComparisonSampleExecution | None
 
 
 class JobPage(Schema):

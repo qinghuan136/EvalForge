@@ -123,6 +123,27 @@ test('SSE rejects events for another conversation or another run', async (t) => 
   await assert.rejects(streamAssistant(request, handlers()), /所属会话或运行不一致/)
 })
 
+test('SSE preserves the stop reason independently of the write outcome', async (t) => {
+  const stop = { code: 'assistant_limit_reached', message: '已达到本轮模型请求上限。',
+    limit_kind: 'model_requests', tool_name: 'inspect', write_outcome: 'unknown' }
+  mockStream(t, frame('error', stop))
+  await assert.rejects(streamAssistant(request, handlers()), (error) => {
+    assert.equal(error.code, stop.code)
+    assert.deepEqual(error.stop, stop)
+    return true
+  })
+})
+
+test('an interrupted run clears unfinished tool statuses and preserves confirmed results', () => {
+  const pending = { calls: [], approvals: [call('approved')] }
+  const live = { events: [event('tool_call', call('finished')), event('tool_result', result('finished')),
+    event('tool_call', call('unfinished'))] }
+  const tools = conversationItems(conversation([], pending), live, { stopped: true, writeUnknown: true }).flatMap((item) => item.tools)
+  assert.deepEqual(tools.map((tool) => [tool.toolCallId, tool.status]), [
+    ['approved', 'unconfirmed'], ['finished', 'success'], ['unfinished', 'interrupted'],
+  ])
+})
+
 test('a broken stream preserves an already delivered display card and never reports done', async (t) => {
   mockStream(t, frame('display', { id: 'card', tool_call_id: 'a', title: 'Runner', description: '保存凭证',
     fields: [{ label: '凭证', value: 'test-token', sensitive: true }] }))

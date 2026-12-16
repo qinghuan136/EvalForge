@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from cryptography.fernet import Fernet
 from dotenv import dotenv_values
 
 CLOUD_ROUTE_ID_PATTERN = r"^[a-z0-9][a-z0-9-]{0,62}$"
@@ -48,12 +49,22 @@ class ServerSettings:
     assistant_models: tuple[str, ...] = ()
     assistant_api_key: str | None = field(default=None, repr=False)
     assistant_base_url: str | None = None
-    assistant_timeout_seconds: int = 90
+    assistant_settings_key: str | None = field(default=None, repr=False)
+    assistant_trusted_model_origins: tuple[str, ...] = ()
+    assistant_timeout_seconds: int = 300
     assistant_lease_seconds: int = 180
     assistant_heartbeat_seconds: int = 60
     snekbox_url: str | None = None
 
     def __post_init__(self):
+        if self.assistant_settings_key is not None:
+            try:
+                Fernet(self.assistant_settings_key)
+            except (TypeError, ValueError):
+                raise ValueError("Invalid EVALFORGE_ASSISTANT_SETTINGS_KEY") from None
+        if any(origin_of(value) != value or urlsplit(value).path or urlsplit(value).query or urlsplit(value).fragment
+               for value in self.assistant_trusted_model_origins):
+            raise ValueError("EVALFORGE_ASSISTANT_TRUSTED_MODEL_ORIGINS must contain exact origins")
         if self.snekbox_url is not None:
             origin_of(self.snekbox_url)
             url = urlsplit(self.snekbox_url)
@@ -144,7 +155,12 @@ class ServerSettings:
             ),
             assistant_api_key=values.get("EVALFORGE_ASSISTANT_API_KEY") or None,
             assistant_base_url=values.get("EVALFORGE_ASSISTANT_BASE_URL") or None,
-            assistant_timeout_seconds=int(values.get("EVALFORGE_ASSISTANT_TIMEOUT_SECONDS", "90")),
+            assistant_settings_key=values.get("EVALFORGE_ASSISTANT_SETTINGS_KEY") or None,
+            assistant_trusted_model_origins=tuple(
+                origin.strip() for origin in (values.get("EVALFORGE_ASSISTANT_TRUSTED_MODEL_ORIGINS") or "").split(",")
+                if origin.strip()
+            ),
+            assistant_timeout_seconds=int(values.get("EVALFORGE_ASSISTANT_TIMEOUT_SECONDS", str(cls.assistant_timeout_seconds))),
             assistant_lease_seconds=int(values.get("EVALFORGE_ASSISTANT_LEASE_SECONDS", "180")),
             assistant_heartbeat_seconds=int(values.get("EVALFORGE_ASSISTANT_HEARTBEAT_SECONDS", "60")),
             snekbox_url=values.get("EVALFORGE_SNEKBOX_URL") or None,

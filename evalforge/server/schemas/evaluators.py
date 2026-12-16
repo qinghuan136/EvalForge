@@ -51,8 +51,21 @@ class CodeEvaluationSnapshot(CodeEvaluationConfig):
     code_evaluator_version_number: PositiveDbId
 
 
-ExperimentEvaluatorConfig = EvaluatorConfig | CodeEvaluationConfig
-ExperimentEvaluatorSnapshot = EvaluatorSnapshot | CodeEvaluationSnapshot
+class LLMEvaluationConfig(NamedEvaluation):
+    kind: Literal["LLM"]
+    llm_evaluator_version_id: PositiveDbId
+    input_mapping: InputMapping
+
+
+class LLMEvaluationSnapshot(LLMEvaluationConfig):
+    llm_evaluator_id: PositiveDbId
+    llm_evaluator_name: str
+    llm_evaluator_version_number: PositiveDbId
+    output_configs: list[dict[str, JsonValue]]
+
+
+ExperimentEvaluatorConfig = EvaluatorConfig | CodeEvaluationConfig | LLMEvaluationConfig
+ExperimentEvaluatorSnapshot = EvaluatorSnapshot | CodeEvaluationSnapshot | LLMEvaluationSnapshot
 
 
 class DatasetEvaluatorDetail(EvaluatorSnapshot):

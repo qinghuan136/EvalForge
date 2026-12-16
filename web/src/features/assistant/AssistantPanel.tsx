@@ -28,7 +28,7 @@ export function AssistantPanel({ open, pageContext, contextLabel, onClose, conve
     if (!open) return
     if (follow.current) latest()
     else setUnread(true)
-  }, [open, chat.items, chat.preview, chat.displays.length, chat.actions, layout.size.height])
+  }, [open, chat.items, chat.preview, chat.displays.length, chat.actions, chat.stop, chat.connectionLost, layout.size.height])
 
   return <section ref={panel} id="assistant-panel" className="assistant-panel" role="dialog" aria-modal="false"
     aria-labelledby="assistant-panel-title" hidden={!open} tabIndex={-1}
@@ -72,7 +72,16 @@ export function AssistantPanel({ open, pageContext, contextLabel, onClose, conve
       <AssistantMessages items={chat.items} preview={chat.preview} failed={chat.previewFailed} />
       {chat.syncError ? <div><p role="alert" className="error-message">本轮已保存，历史尚未同步：{chat.syncError}</p>
         <button className="button" disabled={transcript.isFetching} onClick={() => void chat.refreshTranscript()}>重新读取已保存的对话</button></div> : null}
-      {transcript.data?.error ? <p role="alert" className="error-message">{transcript.data.error.message}</p> : null}
+      {chat.stop ? <div role="alert" className="error-message">
+        <p>{chat.stop.message}</p>
+        {chat.writeUnknown && chat.stop.code !== 'assistant_execution_uncertain'
+          ? <p>请先核对已批准的写操作，再开启新对话。</p> : null}
+      </div> : null}
+      {chat.connectionLost ? <div role="status">
+        <p>{chat.checkingConnection ? '连接已断开，正在核对执行状态。' : '连接已断开，请核对会话状态。'}</p>
+        {!chat.checkingConnection && !transcript.isError ? <button className="button" type="button"
+          onClick={() => void chat.refreshTranscript()}>重新读取会话</button> : null}
+      </div> : null}
       {chat.actions.length ? <AssistantApprovals key={`${sessionId}:${chat.approvalRevision}`}
         actions={chat.actions} disabled={busy || !!chat.syncError} onSubmit={chat.submitDecisions} /> : null}
       {chat.displays.map((card) => <AssistantDisplayCard key={card.id} card={card} />)}

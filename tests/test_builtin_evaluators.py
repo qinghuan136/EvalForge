@@ -12,6 +12,13 @@ class BuiltinExecutionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(error)
         self.assertEqual((result.score, result.label), (1.0, "true"))
 
+    async def test_invalid_schema_and_unresolved_references_are_evaluation_errors(self):
+        for schema in ({"type": "typo"}, {"$ref": "https://example.invalid/schema.json"}):
+            with self.subTest(schema=schema):
+                result, error = await evaluate_builtin("json_schema", {"actual": {}, "schema_definition": schema})
+                self.assertEqual(error, "评分器或输入无效")
+                self.assertIsNone(result.score)
+
 
 class BuiltinEvaluatorTests(unittest.TestCase):
     def test_registered_rules_expose_input_and_output_definitions(self):
@@ -21,6 +28,11 @@ class BuiltinEvaluatorTests(unittest.TestCase):
             "regex": ("CATEGORICAL", "MAXIMIZE"),
             "levenshtein_distance": ("CONTINUOUS", "MINIMIZE"),
             "json_distance": ("CONTINUOUS", "MINIMIZE"),
+            "json_schema": ("CATEGORICAL", "MAXIMIZE"),
+            "json_subset": ("CATEGORICAL", "MAXIMIZE"),
+            "numeric_match": ("CATEGORICAL", "MAXIMIZE"),
+            "list_f1": ("CONTINUOUS", "MAXIMIZE"),
+            "retrieval_recall_at_k": ("CONTINUOUS", "MAXIMIZE"),
         }
         self.assertEqual({rule.key for rule in list_builtin_evaluators()}, expected.keys())
         for key, (output_type, direction) in expected.items():
@@ -70,3 +82,92 @@ class BuiltinEvaluatorTests(unittest.TestCase):
             get_builtin_evaluator("regex").evaluate({"pattern": "[", "text": "hello"})
         with self.assertRaisesRegex(ValueError, "Invalid JSON in 'actual'"):
             get_builtin_evaluator("json_distance").evaluate({"expected": {}, "actual": "plain"})
+
+    def test_json_schema_resolves_local_refs_and_explains_first_failure(self):
+        rule = get_builtin_evaluator("json_schema")
+        schema = {
+            "type": "object",
+            "required": ["action"],
+            "properties": {"action": {"$ref": "#/$defs/action"}},
+            "$defs": {"action": {"enum": ["approve", "reject"]}},
+        }
+        for actual, score, detail in (
+            ('{"action":"approve"}', 1.0, "satisfies"),
+            ({"action": "ignore"}, 0.0, "$.action: violates enum"),
+            ({}, 0.0, "$.action: violates required"),
+            ("NaN", 0.0, "not valid JSON"),
+        ):
+            with self.subTest(actual=actual):
+                result = rule.evaluate({"actual": actual, "schema_definition": schema})
+                self.assertEqual(result.score, score)
+                self.assertIn(detail, result.explanation)
+        self.assertEqual(rule.evaluate({"actual": {}, "schema_definition": False}).score, 0.0)
+
+    def test_json_subset_ignores_only_extra_object_fields(self):
+        rule = get_builtin_evaluator("json_subset")
+        expected = {"items": [{"name.id": "a"}, None]}
+        for actual, score, detail in (
+            ('{"items":[{"name.id":"a","extra":1},null],"extra":0}', 1.0, "contains"),
+            ({"items": [{}, None]}, 0.0, '$.items[0]["name.id"]: required field is missing'),
+            ({"items": [None, {"name.id": "a"}]}, 0.0, "$.items[0]: value or type differs"),
+            ({"items": [{"name.id": "a"}, None, None]}, 0.0, "$.items: array length differs"),
+            ("plain", 0.0, "not valid JSON"),
+        ):
+            with self.subTest(actual=actual):
+                result = rule.evaluate({"expected": expected, "actual": actual})
+                self.assertEqual(result.score, score)
+                self.assertIn(detail, result.explanation)
+        self.assertEqual(rule.evaluate({"expected": True, "actual": 1}).score, 0.0)
+        self.assertEqual(rule.evaluate({"expected": 1, "actual": 1.0}).score, 1.0)
+        self.assertEqual(rule.evaluate({"expected": "plain", "actual": "plain", "parse_strings": False}).score, 1.0)
+        with self.assertRaises(ValueError):
+            rule.evaluate({"expected": "plain", "actual": {}})
+
+    def test_numeric_match_includes_tolerance_boundary_and_keeps_integer_precision(self):
+        rule = get_builtin_evaluator("numeric_match")
+        for actual, score in ((100.01, 1.0), (99.99, 1.0), (100.011, 0.0)):
+            with self.subTest(actual=actual):
+                result = rule.evaluate({"expected": 100, "actual": actual, "tolerance": 0.01})
+                self.assertEqual(result.score, score)
+                self.assertIn("tolerance 0.01", result.explanation)
+        self.assertEqual(rule.evaluate({"expected": 10**30, "actual": 10**30 + 1}).score, 0.0)
+        for actual, tolerance in ((True, 0), ("100", 0), (float("inf"), 0), (100, -1)):
+            with self.subTest(actual=actual, tolerance=tolerance), self.assertRaises(ValidationError):
+                rule.evaluate({"expected": 100, "actual": actual, "tolerance": tolerance})
+
+    def test_list_f1_uses_sets_and_handles_empty_lists(self):
+        rule = get_builtin_evaluator("list_f1")
+        for actual, expected, score in (
+            (["refund", "invoice", "refund"], ["refund", "support"], 0.5),
+            ([1, 2, 1], [2, 1], 1.0),
+            ([42], ["42"], 0.0),
+            ([], [], 1.0),
+            ([], ["refund"], 0.0),
+            (["refund"], [], 0.0),
+        ):
+            with self.subTest(actual=actual, expected=expected):
+                result = rule.evaluate({"actual": actual, "expected": expected})
+                self.assertEqual(result.score, score)
+                self.assertIsNone(result.label)
+
+    def test_retrieval_recall_cuts_ranking_before_deduplication(self):
+        rule = get_builtin_evaluator("retrieval_recall_at_k")
+        expected = ["p2", "p7", "p2"]
+        actual = ["p2", "p2", "p9", "p7"]
+        result = rule.evaluate({"actual": actual, "expected": expected, "k": 3})
+        self.assertEqual(result.score, 0.5)
+        self.assertEqual(result.explanation, "Recall@3: 1/2. Matched: 'p2'. Missed: 'p7'.")
+        self.assertEqual(rule.evaluate({"actual": actual, "expected": expected, "k": 10}).score, 1.0)
+        self.assertEqual(rule.evaluate({"actual": [], "expected": expected, "k": 3}).score, 0.0)
+
+    def test_list_rules_require_typed_arrays_and_recall_requires_labels_and_cutoff(self):
+        for key, inputs in (
+            ("list_f1", {"actual": "[1]", "expected": [1]}),
+            ("list_f1", {"actual": [{"id": 1}], "expected": [1]}),
+            ("list_f1", {"actual": [True], "expected": [1]}),
+            ("retrieval_recall_at_k", {"actual": [], "expected": [], "k": 3}),
+            ("retrieval_recall_at_k", {"actual": [], "expected": [1], "k": 0}),
+            ("retrieval_recall_at_k", {"actual": [], "expected": [1], "k": 1.5}),
+        ):
+            with self.subTest(key=key, inputs=inputs), self.assertRaises(ValidationError):
+                get_builtin_evaluator(key).evaluate(inputs)

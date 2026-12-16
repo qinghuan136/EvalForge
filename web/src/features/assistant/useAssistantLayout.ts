@@ -13,11 +13,15 @@ export function useAssistantLayout(userId: number) {
     try { return loadLayout(localStorage.getItem(key), viewportSize()) }
     catch { return defaultLayout(viewportSize()) }
   })
+  // Keep the preferred desktop position when a narrow viewport temporarily clamps it.
+  const preferred = useRef(layout.position)
+  const previousViewport = useRef(viewport)
   const current = useRef(layout)
   const gesture = useRef<Gesture | undefined>(undefined)
   const dragged = useRef(false)
   function update(next: AssistantLayout) { current.current = next; setLayout(next) }
   function persist() {
+    preferred.current = current.current.position
     try { localStorage.setItem(key, JSON.stringify(current.current)) }
     catch { /* Geometry remains usable in memory when storage is unavailable. */ }
   }
@@ -25,7 +29,13 @@ export function useAssistantLayout(userId: number) {
     function resize() {
       const nextViewport = viewportSize()
       setViewport(nextViewport)
-      const next = { ...current.current, position: fitPosition(current.current.position, nextViewport) }
+      const previousDefault = defaultLayout(previousViewport.current).position
+      const { x, y } = preferred.current
+      if (x === previousDefault.x && y === previousDefault.y) {
+        preferred.current = defaultLayout(nextViewport).position
+      }
+      previousViewport.current = nextViewport
+      const next = { ...current.current, position: fitPosition(preferred.current, nextViewport) }
       current.current = next
       setLayout(next)
     }

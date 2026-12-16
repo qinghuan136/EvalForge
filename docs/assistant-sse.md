@@ -80,7 +80,7 @@ Agent 运行入口统一消费 `event_stream_handler`，经过展示过滤后送
 ```
 
 - 同批卡片共用外层 Revision。每张卡片含调用 ID、工具名、固定标题、描述和实际业务参数。
-- 五个写工具可附 `approval_description`，最多 500 字符，由模型解释操作目的。后端从展示参数中移出该字段，将它作为描述。省略时按工具名和目标生成默认描述。
+- 写工具可附 `approval_description`，最多 500 字符，由模型解释操作目的。后端从展示参数中移出该字段，将它作为描述。省略时按工具名和目标生成默认描述。
 - 描述仅供阅读。执行使用保存的原生 Deferred Tools 调用，前端只提交调用 ID 对应的布尔决定。
 - 前端按已支持的工具类型渲染卡片，逐项选择批准或拒绝，全部选择后一次提交。当前流仍在执行时禁用提交。
 - 该事件只在存储提交后发送，可以直接用于展示；`done` 负责结束本轮。会话详情的 `actions` 返回同样的卡片结构，刷新后从数据库重建。
@@ -133,10 +133,12 @@ Agent 运行入口统一消费 `event_stream_handler`，经过展示过滤后送
 ## error
 
 ```json
-{"code":"assistant_timeout","message":"助手回答超时，请重试"}
+{"code":"assistant_limit_reached","message":"已达到本轮模型请求上限。","limit_kind":"model_requests","write_outcome":"unknown"}
 ```
 
-发送后关闭流。前端保留本轮已收到的 `display` 卡片，刷新会话状态，再按错误状态继续处理。`error` 后不发送 `done`，断线也不自动重放审批。
+整轮停止时发送 `error` 并关闭流。会话详情的 `error` 保存相同字段。`assistant_limit_reached` 带 `limit_kind`，值为 `model_requests` 或 `tool_calls`。`assistant_tool_retries_exhausted` 带 `tool_name`。整轮超时、模型服务失败和失去执行权分别使用 `assistant_timeout`、`assistant_model_failed` 和 `assistant_run_expired`。
+
+单次工具失败或超时反馈仍通过 `tool_result` 传递，Agent 正常结束时照常发 `done`。审批执行中断且结果待核对时，`write_outcome` 为 `unknown`，原审批无法再次提交。前端保留已收到的 `display` 卡片。连接先断开时，前端重新读取会话详情确认执行状态。
 
 ## 顺序与验证
 

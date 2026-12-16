@@ -1,11 +1,38 @@
-# EvalForge V0
+# EvalForge
+
+面向 AI Agent 的评测与回归分析平台。用同一组样本对比两个版本，定位退步案例，查看执行结果、评分与调用链。
+
+## 快速体验
+
+安装并启动 Docker（Linux 容器和 Docker Compose V2），在仓库根目录运行以下命令。首次构建需联网下载镜像和依赖，无需在宿主机安装 Python、Node.js 或数据库，也无需模型密钥。
+
+```sh
+docker compose up -d --build --wait
+```
+
+打开 [本机演示](http://localhost:8080)，点击 **进入演示，查看实验对比**。如果使用的是 WSL 内独立安装的 Docker Engine，可在 WSL 终端运行 `docker compose up --build` 并保持窗口打开，避免 WSL 空闲退出。
+
+1. **看整体变化**。两组客服意图分类规则在相同的 10 条样本上执行。按意图精确匹配，基线通过率 60%，组合规则通过率 90%。
+2. **查看退步样本**。4 条改善、5 条持平、1 条退步。“我要退货，运费谁承担？”被新版优先匹配为物流。可在「调用链」查看客服意图分类节点的耗时和属性。
+3. **自己跑一轮**。在「实验配置」选一条预置配置，点击「启动 Run」。内置 Demo Runner 支持 `rules` 与 `context` 两个目标。
+
+首次启动自动建表，创建公共演示账号、数据集和实验配置。单实例后端与 Runner 在同一容器中通过 WebSocket 通信，实际执行 HTTP 调用、流式输出、评分与 OTLP 上报。示例 Agent 使用本地确定性规则，分数仅用于演示回归分析。此模式不预配大模型助手、LLM 评分或 Python 沙箱。
+
+**仅限本机体验**。只发布回环地址的 Web 端口。请勿对公网开放、上传敏感数据或填入真实密钥。请保留演示账号、Runner 凭证和预置实验，以免影响下次启动。正式环境使用独立的 [双实例 HTTPS 部署示例](deploy/README.md)。
+
+- 端口被占用时，在仓库根目录的 `.env` 中设置 `DEMO_PORT=18080`，重新运行启动命令，访问 http://localhost:18080。
+- 用 `docker compose ps` 查看服务状态，用 `docker compose logs demo` 检查初始化或 Runner 连接问题。
+- 用 `docker compose down` 停止演示并保留数据。再次启动会复用原有实验。
+- **清空演示数据** 仅在确认可以删除全部演示实验、账号、凭证和本地 Runner 状态时运行 `docker compose down -v`，然后重新启动。
+
+## 项目文档与早期 V0 离线用法
 
 本地 JSON Dataset → Experiment Runner → Task → Evaluator → 终端摘要 / JSON 报告。
 
 Python 3.11+。V0 离线实验执行仅使用标准库，无需启动 Phoenix、数据库或模型服务。
 项目已另外安装 PostgreSQL 基础设施（SQLAlchemy + asyncpg + Alembic），使用方式见 [数据库说明](docs/database.md)。
 云端 Redis 异步连接基础设施已就绪（redis-py），配置、资源管理与检查命令见 [Redis 说明](docs/redis.md)。
-当前 27 张表已定义 ORM（含停用保留的旧配置及尚未接入的 ConversationRecord / Entry），云端主链为 Experiment → Job → RunnerAttempt；每个 Job 的评分保存为 JobEvaluation；结构和迁移边界见 [ORM 说明](docs/orm.md)。
+云端主链为 Experiment → Job → RunnerAttempt；每个 Job 的评分保存为 JobEvaluation；结构和迁移边界见 [ORM 说明](docs/orm.md)。
 
 实验详情页内置 [评测助手](docs/assistant.md)，可对话查询实验状态、Job 和评分进度。
 新增用户、Runner 与凭证三张表，字段及 Mermaid ER 图见 [身份与凭证设计](docs/auth-schema.md)。

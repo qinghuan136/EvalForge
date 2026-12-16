@@ -1,9 +1,11 @@
 """实验 API 契约：版本快照、创建事务、归属、分页及 Job 进度。"""
 
+import json
 from dataclasses import replace
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock, patch
 
+from cryptography.fernet import Fernet
 from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import delete, event, func, select, update
 from sqlalchemy.exc import OperationalError
@@ -16,6 +18,9 @@ from evalforge.db.models import (
 from evalforge.server.runner_connections import RUNNER_SESSION_PREFIX, RegisteredConnection, RunnerConnections
 from evalforge.server.services.evaluation_queries import missing_evaluation_items
 from evalforge.server.services.evaluations import EvaluationService
+from test_llm_evaluator_api import (
+    EVALUATORS as LLM_EVALUATORS, MODEL as JUDGE_MODEL, MODELS as JUDGE_MODELS, judge_response, mock_provider,
+)
 
 
 class ExperimentAPITests(APITestCase):
@@ -101,6 +106,79 @@ class ExperimentAPITests(APITestCase):
         self.assertEqual(response.status_code, 201, response.text)
         self.assertEqual(response.headers["cache-control"], "no-store")
         return response.json()
+
+    async def test_llm_judge_uses_current_model_and_records_each_execution_model(self):
+        models = self.app.state.judge_models
+        models.config = replace(self.config, assistant_settings_key=Fernet.generate_key().decode())
+        model = await self.client.post(JUDGE_MODELS, json=JUDGE_MODEL)
+        self.assertEqual(model.status_code, 201, model.text)
+        model_id = model.json()["id"]
+        evaluator = await self.client.post(LLM_EVALUATORS, json={"name": "faithfulness", "template_key": "faithfulness"})
+        self.assertEqual(evaluator.status_code, 201, evaluator.text)
+        url = f"{LLM_EVALUATORS}/{evaluator.json()['id']}"
+        saved = await self.client.patch(url + "/draft", json={"model_setting_id": model_id})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        published = await self.client.post(url + "/versions")
+        self.assertEqual(published.status_code, 201, published.text)
+        mapping = {"path_mapping": {"answer": "$.output.answer"}, "literal_mapping": {"evidence": ["退货期为七天"]}}
+        config = await self.save_config(evaluators=[{"kind": "LLM", "name": "faithfulness",
+                                                    "llm_evaluator_version_id": published.json()["id"],
+                                                    "input_mapping": mapping}])
+        self.assertEqual(config["evaluators"][0]["llm_evaluator_version_number"], 1)
+        runs = []
+        with patch.object(self.app.state.scheduler, "has_ready_runner", return_value=True):
+            for _ in range(2):
+                response = await self.client.post(f"/api/v1/runners/{self.runner_id}/experiment-configs/{config['id']}/runs",
+                                                  json={"dataset_version_id": self.v2})
+                self.assertEqual(response.status_code, 201, response.text)
+                runs.append(response.json()["experiment_id"])
+        job_ids = []
+        items = []
+        async with self.database.transaction() as db:
+            for run_id in runs:
+                experiment = await db.get(Experiment, run_id)
+                experiment.status = "running"
+                job = await db.scalar(select(Job).where(Job.experiment_id == run_id,
+                                                        Job.dataset_example_id == self.example_ids[0]))
+                job.status = "succeeded"
+                job.output = {"task_output": {"answer": "七天内可以退货"}}
+                job_ids.append(job.job_id)
+                await db.flush()
+                items.append((await missing_evaluation_items(db, Job.id == job.id))[0][1])
+
+        observed = []
+
+        def respond(request):
+            observed.append(json.loads(request.content)["model"])
+            return judge_response("pass")
+
+        preview_request = {"draft": saved.json()["draft"], "sample": {"type": "job", "experiment_id": runs[0],
+                           "job_id": job_ids[0], "input_mapping": mapping}}
+        service = EvaluationService(self.database, judge=models)
+        with mock_provider(respond):
+            await service.run(items[0])
+            preview = await self.client.post(LLM_EVALUATORS + "/preview", json=preview_request)
+            self.assertEqual(preview.status_code, 200, preview.text)
+            self.assertEqual(preview.json()["inputs"]["answer"], "七天内可以退货")
+            changed = await self.client.patch(f"{JUDGE_MODELS}/{model_id}", json={"model_name": "judge-b"})
+            self.assertEqual(changed.status_code, 200, changed.text)
+            self.assertEqual((await self.client.post(url + "/archive")).status_code, 200)
+            await service.run(items[1])
+        self.assertEqual(observed, ["judge-a", "judge-a", "judge-b"])
+        for run_id, job_id, name in zip(runs, job_ids, ("judge-a", "judge-b")):
+            detail = await self.client.get(f"/api/v1/experiments/{run_id}/jobs/{job_id}")
+            self.assertEqual(detail.status_code, 200, detail.text)
+            score, = detail.json()["evaluations"]
+            self.assertEqual((score["score"], score["label"], score["error"]), (1.0, "pass", None))
+            self.assertEqual(score["judge"]["model_name"], name)
+        async with self.database.transaction() as db:
+            self.assertEqual((await db.scalars(select(JobEvaluation.annotator_kind))).all(), ["LLM", "LLM"])
+
+        bob = self.new_client()
+        await self.register("bob", bob)
+        await self.login(bob, username="bob")
+        response = await bob.post(LLM_EVALUATORS + "/preview", json=preview_request)
+        self.assertEqual(response.status_code, 404, response.text)
 
     async def test_config_revisions_only_advance_on_changes_and_list_latest_per_group(self):
         await self.redis.delete(RUNNER_SESSION_PREFIX + self.runner_id)
@@ -242,7 +320,12 @@ class ExperimentAPITests(APITestCase):
         self.assertEqual(catalog.status_code, 200, catalog.text)
         self.assertEqual(catalog.headers["cache-control"], "no-store")
         rules = {rule["key"]: rule for rule in catalog.json()}
-        self.assertEqual(len(rules), 5)
+        self.assertTrue({"json_schema", "json_subset", "numeric_match"} <= rules.keys())
+        for key in ("list_f1", "retrieval_recall_at_k"):
+            self.assertEqual(rules[key]["output_configs"], [{
+                "name": key, "type": "CONTINUOUS", "optimization_direction": "MAXIMIZE",
+                "lower_bound": 0.0, "upper_bound": 1.0,
+            }])
         self.assertEqual(set(rules["exact_match"]["input_schema"]["required"]), {"actual", "expected"})
         self.assertEqual(rules["exact_match"]["output_configs"][0]["name"], "exact_match")
         first = await self.create_evaluator()
@@ -320,13 +403,36 @@ class ExperimentAPITests(APITestCase):
                 "path_mapping": {"actual": "$.output.category", "expected": "$.reference.category"},
                 "literal_mapping": {"case_sensitive": False},
             }),
+            self.evaluator_payload(name="schema", evaluator_key="json_schema", input_mapping={
+                "path_mapping": {"actual": "$.output"},
+                "literal_mapping": {"schema_definition": {
+                    "type": "object", "properties": {"answer": {"enum": ["Paris"]}},
+                }},
+            }),
+            self.evaluator_payload(name="subset", evaluator_key="json_subset", input_mapping={
+                "path_mapping": {"actual": "$.output"},
+                "literal_mapping": {"expected": {"category": "geography"}},
+            }),
+            self.evaluator_payload(name="amount", evaluator_key="numeric_match", input_mapping={
+                "path_mapping": {"actual": "$.output.amount", "expected": "$.reference.amount"},
+                "literal_mapping": {"tolerance": 0.01},
+            }),
+            self.evaluator_payload(name="f1", evaluator_key="list_f1", input_mapping={
+                "path_mapping": {"actual": "$.output.topics", "expected": "$.reference.topics"},
+            }),
+            self.evaluator_payload(name="recall", evaluator_key="retrieval_recall_at_k", input_mapping={
+                "path_mapping": {"actual": "$.output.retrieved_ids", "expected": "$.reference.relevant_ids"},
+                "literal_mapping": {"k": 3},
+            }),
         ]
         async with self.database.transaction() as db:
             revision = await db.get(DatasetExampleRevision, self.updated_revision)
-            revision.output = {"answer": "Paris", "category": "Geography"}
+            revision.output = {"answer": "Paris", "category": "Geography", "amount": 100,
+                               "topics": ["travel", "museum"], "relevant_ids": ["p2", "p7"]}
         created = (await self.create_experiment(evaluators=mappings)).json()
         experiment_id = created["experiment_id"]
-        self.assertEqual([row["name"] for row in created["evaluators"]], ["answer", "category"])
+        self.assertEqual([row["name"] for row in created["evaluators"]],
+                         ["answer", "category", "schema", "subset", "amount", "f1", "recall"])
         self.assertTrue(all(row["dataset_evaluator_id"] is None for row in created["evaluators"]))
         self.assertEqual(created["evaluators"][1]["output_configs"][0]["name"], "category")
 
@@ -337,7 +443,8 @@ class ExperimentAPITests(APITestCase):
             job = await db.scalar(select(Job).where(Job.experiment_id == experiment_id,
                                                     Job.dataset_example_id == self.example_ids[0]))
             job.status = "succeeded"
-            job.output = {"task_output": {"answer": "London", "category": "geography"}}
+            job.output = {"task_output": {"answer": "London", "category": "geography", "amount": 100.01,
+                                         "topics": ["travel", "food"], "retrieved_ids": ["p2", "p2", "p9", "p7"]}}
             job_pk = job.id
             await db.flush()
             items = await missing_evaluation_items(db, Job.id == job_pk)
@@ -349,7 +456,10 @@ class ExperimentAPITests(APITestCase):
             scores = (await db.execute(select(JobEvaluation.name, JobEvaluation.score, JobEvaluation.error)
                                        .where(JobEvaluation.experiment_run_id == job_pk)
                                        .order_by(JobEvaluation.name))).all()
-        self.assertEqual(scores, [("answer", 0.0, None), ("category", 1.0, None)])
+        self.assertEqual(scores, [
+            ("amount", 1.0, None), ("answer", 0.0, None), ("category", 1.0, None),
+            ("f1", 0.5, None), ("recall", 0.5, None), ("schema", 0.0, None), ("subset", 1.0, None),
+        ])
 
     async def test_invalid_inline_evaluators_do_not_create_experiments(self):
         first = self.evaluator_payload()
@@ -359,6 +469,10 @@ class ExperimentAPITests(APITestCase):
             ({"evaluators": [self.evaluator_payload(evaluator_key="missing")]}, 404, "builtin_evaluator_not_found"),
             ({"evaluators": [self.evaluator_payload(input_mapping={"path_mapping": {"actual": "$.output"}})]},
              422, "invalid_input_mapping"),
+            ({"evaluators": [self.evaluator_payload(evaluator_key="retrieval_recall_at_k", input_mapping={
+                "path_mapping": {"actual": "$.output.retrieved_ids", "expected": "$.reference.relevant_ids"},
+                "literal_mapping": {"k": 0},
+            })]}, 422, "invalid_input_mapping"),
         ):
             with self.subTest(changes=changes):
                 response = await self.client.post(self.path, json=self.payload(**changes))
@@ -544,6 +658,9 @@ class ExperimentAPITests(APITestCase):
             ({"status": "cancelled"}, [second_id]),
             ({"group_id": group_id, "version": 2, "status": "cancelled"}, [second_id]),
             ({"group_id": group_id, "version": 2, "status": "pending"}, []),
+            ({"dataset_id": self.dataset_id, "status": "cancelled"}, [second_id]),
+            ({"dataset_id": other_dataset_id, "status": "cancelled"}, []),
+            ({"dataset_id": other_dataset_id}, [third_id]),
         ):
             with self.subTest(params=params):
                 result = await self.client.get(path, params=params)
@@ -558,10 +675,253 @@ class ExperimentAPITests(APITestCase):
         await self.register("bob", other)
         await self.login(other, username="bob")
         self.assertEqual((await other.get(path)).json(), {"items": [], "page": 1, "pagesize": 20, "total": 0})
+        self.assertEqual((await other.get(path, params={"dataset_id": self.dataset_id})).json()["total"], 0)
         self.assert_error(await other.get(path, params={"group_id": group_id}), 404, "experiment_config_not_found")
         for params in ({"group_id": "invalid"}, {"version": 0}, {"status": "succeeded"},
-                       {"page": 0}, {"pagesize": 101}):
+                       {"page": 0}, {"pagesize": 101}, {"dataset_id": 0}):
             self.assert_error(await self.client.get(path, params=params), 422, "invalid_request")
+
+    async def test_run_comparison_pairs_repetitions_and_excludes_ineligible_scores(self):
+        async with self.database.transaction() as db:
+            new_example = DatasetExample(dataset_id=self.dataset_id)
+            db.add(new_example)
+            await db.flush()
+            await self.revise(db, new_example.id, self.v2, "CREATE")
+        match = self.evaluator_payload(name="match")
+        distance = self.evaluator_payload(name="distance", evaluator_key="levenshtein_distance")
+        recall = self.evaluator_payload(name="recall", evaluator_key="retrieval_recall_at_k", input_mapping={
+            "path_mapping": {"actual": "$.output.retrieved_ids", "expected": "$.reference.relevant_ids"},
+            "literal_mapping": {"k": 3},
+        })
+        baseline = (await self.create_experiment(dataset_version_id=self.v1, repetitions=4, evaluators=[
+            match, distance, self.evaluator_payload(name="changed"), self.evaluator_payload(name="removed"), recall,
+        ])).json()["experiment_id"]
+        candidate = (await self.create_experiment(dataset_version_id=self.v2, repetitions=5, evaluators=[
+            match, distance, self.evaluator_payload(name="changed", input_mapping={
+                **match["input_mapping"], "literal_mapping": {"case_sensitive": True},
+            }), self.evaluator_payload(name="added"), recall,
+        ])).json()["experiment_id"]
+        async with self.database.transaction() as db:
+            await db.execute(update(Experiment).where(Experiment.id.in_((baseline, candidate))).values(status="completed"))
+            jobs = await db.scalars(select(Job).where(Job.experiment_id.in_((baseline, candidate))))
+            for job in jobs:
+                on_candidate = job.experiment_id == candidate
+                common = job.dataset_example_id == self.example_ids[2]
+                repeat = job.repetition_number
+                job.status = "succeeded"
+                job.output = {"task_output": {}}
+                job.duration_ms = 10 * repeat + (5 if on_candidate else 0)
+                if on_candidate and common and repeat == 4:
+                    job.status = "failed"
+                    job.error = {"code": "exec_failed", "message": "failed"}
+                    continue
+                if on_candidate and common and repeat == 3:
+                    job.duration_ms = None
+                else:
+                    match_error = "评分失败" if on_candidate and common and repeat == 2 else None
+                    db.add(JobEvaluation(experiment_run_id=job.id, name="match", annotator_kind="CODE",
+                                         score=None if match_error else int(on_candidate), error=match_error,
+                                         start_time=job.created_at, end_time=job.created_at))
+                if common and repeat <= 3:
+                    db.add(JobEvaluation(experiment_run_id=job.id, name="distance", annotator_kind="CODE",
+                                         score=(1, 2, 2)[repeat - 1] if on_candidate else (4, 1, 2)[repeat - 1],
+                                         start_time=job.created_at, end_time=job.created_at))
+                if common and repeat == 1:
+                    db.add(JobEvaluation(experiment_run_id=job.id, name="recall", annotator_kind="CODE",
+                                         score=1.0 if on_candidate else 0.5,
+                                         start_time=job.created_at, end_time=job.created_at))
+
+        await self.redis.delete(RUNNER_SESSION_PREFIX + self.runner_id)
+        path = "/api/v1/experiment-runs"
+        options = await self.client.get(path, params={"dataset_id": self.dataset_id, "status": "completed"})
+        self.assertEqual({item["experiment_id"] for item in options.json()["items"]}, {baseline, candidate})
+        path += "/compare/summary"
+        response = await self.client.get(path, params={"baseline_run_id": baseline, "candidate_run_id": candidate})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        result = response.json()
+        self.assertEqual(result["baseline"]["dataset_version_id"], self.v1)
+        self.assertEqual(result["candidate"]["dataset_version_id"], self.v2)
+        self.assertEqual(result["candidate"]["progress"]["failed"], 1)
+        self.assertEqual(result["examples"], dict(
+            matched=1, revision_changed=1, revision_unknown=0, baseline_only=1, candidate_only=1,
+        ))
+        self.assertEqual(result["executions"], dict(
+            matched=4, revision_changed=4, revision_unknown=0, baseline_only=4, candidate_only=7,
+        ))
+        self.assertEqual(result["succeeded_pairs"], 3)
+        self.assertEqual(result["duration_ms"], dict(baseline_value=15, candidate_value=20, delta=5, valid_pairs=2))
+        by_key = {entry["metric_key"]: entry for entry in result["metrics"]}
+        self.assertEqual(by_key["match"], dict(
+            metric_key="match", reason=None, value_kind="pass_rate", optimization_direction="MAXIMIZE",
+            baseline_value=0, candidate_value=1, delta=1, valid_pairs=1, missing_pairs=1, error_pairs=1,
+            improved_pairs=1, regressed_pairs=0, unchanged_pairs=0,
+        ))
+        distance_summary = by_key["distance"]
+        self.assertEqual(distance_summary["optimization_direction"], "MINIMIZE")
+        self.assertAlmostEqual(distance_summary["delta"], -2 / 3)
+        self.assertEqual((distance_summary["improved_pairs"], distance_summary["regressed_pairs"],
+                          distance_summary["unchanged_pairs"]), (1, 1, 1))
+        self.assertEqual(by_key["recall"], dict(
+            metric_key="recall", reason=None, value_kind="mean_score", optimization_direction="MAXIMIZE",
+            baseline_value=0.5, candidate_value=1.0, delta=0.5, valid_pairs=1, missing_pairs=2, error_pairs=0,
+            improved_pairs=1, regressed_pairs=0, unchanged_pairs=0,
+        ))
+        self.assertEqual({key: by_key[key]["reason"] for key in ("changed", "removed", "added")}, {
+            "changed": "different_configuration", "removed": "candidate_missing", "added": "baseline_missing",
+        })
+        swapped = await self.client.get(path, params={"baseline_run_id": candidate, "candidate_run_id": baseline})
+        self.assertEqual(swapped.json()["duration_ms"]["delta"], -5)
+        self.assertEqual(swapped.json()["metrics"][0]["regressed_pairs"], 1)
+
+        samples_path = "/api/v1/experiment-runs/compare/samples"
+        params = {"baseline_run_id": baseline, "candidate_run_id": candidate}
+        listed = await self.client.get(samples_path, params={**params, "pagesize": 100})
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual(listed.headers["cache-control"], "no-store")
+        unfiltered = listed.json()
+        self.assertEqual(unfiltered["total"], sum(result["executions"].values()))
+        self.assertIsNone(unfiltered["items"][0]["baseline"]["evaluation"])
+        for metric, change, count, repeats in (
+            ("match", "improved", by_key["match"]["improved_pairs"], [1]),
+            ("match", "evaluation_error", by_key["match"]["error_pairs"], [2]),
+            ("match", "missing_score", by_key["match"]["missing_pairs"], [3]),
+            ("match", "execution_error", 1, [4]),
+            ("distance", "regressed", distance_summary["regressed_pairs"], [2]),
+            ("distance", "unchanged", distance_summary["unchanged_pairs"], [3]),
+            ("changed", "incomparable", 3, [1, 2, 3]),
+        ):
+            with self.subTest(metric=metric, change=change):
+                response = await self.client.get(samples_path, params={**params, "metric_key": metric, "change": change})
+                self.assertEqual(response.status_code, 200, response.text)
+                body = response.json()
+                self.assertEqual(body["total"], count)
+                self.assertEqual([(item["example_id"], item["repetition_number"], item["change"]) for item in body["items"]],
+                                 [(self.example_ids[2], repeat, change) for repeat in repeats])
+                if change == "improved":
+                    item = body["items"][0]
+                    self.assertEqual(item["delta"], 1)
+                    self.assertEqual(item["baseline"]["evaluation"], {"status": "scored", "score": 0, "label": None})
+                    self.assertIn("version", item["baseline"]["input_preview"])
+                if change == "evaluation_error":
+                    self.assertEqual(body["items"][0]["candidate"]["evaluation"]["status"], "error")
+                    self.assertIsNone(body["items"][0]["delta"])
+                if change == "missing_score":
+                    self.assertEqual(body["items"][0]["candidate"]["evaluation"]["status"], "missing")
+        params = {**params, "change": "revision_changed", "pagesize": 1}
+        for page, repeat in ((2, 2), (5, None)):
+            response = await self.client.get(samples_path, params={**params, "page": page})
+            self.assertEqual(response.status_code, 200, response.text)
+            body = response.json()
+            self.assertEqual(body["total"], 4)
+            self.assertEqual([item["repetition_number"] for item in body["items"]], [] if repeat is None else [repeat])
+        self.assert_error(await self.client.get(samples_path, params={**params, "change": "regressed"}),
+                          422, "comparison_metric_required")
+        self.assert_error(await self.client.get(samples_path, params={**params, "metric_key": "absent"}),
+                          422, "comparison_metric_not_found")
+
+    async def test_comparison_sample_detail_returns_frozen_snapshots_and_both_traces(self):
+        metric = self.evaluator_payload()
+        baseline = (await self.create_experiment(dataset_version_id=self.v1, repetitions=1, evaluators=[metric])).json()
+        candidate = (await self.create_experiment(dataset_version_id=self.v2, repetitions=2, evaluators=[metric])).json()
+        baseline_id, candidate_id = baseline["experiment_id"], candidate["experiment_id"]
+        traces = {}
+        async with self.database.transaction() as db:
+            await db.execute(update(Experiment).values(status="completed"))
+            for job in await db.scalars(select(Job)):
+                job.status = "succeeded"
+                job.trace_id = f"{job.id:032x}"
+                job.output = {"task_output": {"run_id": job.experiment_id, "repeat": job.repetition_number}}
+                traces[job.experiment_id, job.dataset_example_id, job.repetition_number] = job.trace_id
+                db.add(JobEvaluation(experiment_run_id=job.id, name=metric["name"], annotator_kind="CODE",
+                                     score=1, explanation="理由", start_time=job.created_at, end_time=job.created_at))
+        await self.redis.delete(RUNNER_SESSION_PREFIX + self.runner_id)
+
+        path = "/api/v1/experiment-runs/compare/samples"
+        params = {"baseline_run_id": baseline_id, "candidate_run_id": candidate_id, "repetition_number": 1}
+        common, revised, removed = self.example_ids[2], self.example_ids[0], self.example_ids[1]
+        response = await self.client.get(f"{path}/{common}", params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        result = response.json()
+        self.assertEqual(result["alignment"], "matched")
+        self.assertEqual(result["shared_sample"], {
+            "revision_id": self.original_revisions[2], "input": {"version": self.v1}, "reference": {}, "metadata": {},
+        })
+        for side, run_id in (("baseline", baseline_id), ("candidate", candidate_id)):
+            execution = result[side]
+            self.assertIsNone(execution["sample"])
+            self.assertEqual(execution["trace_id"], traces[run_id, common, 1])
+            self.assertEqual(execution["output"], {"run_id": run_id, "repeat": 1})
+            self.assertEqual(execution["evaluations"][0]["explanation"], "理由")
+
+        result = (await self.client.get(f"{path}/{revised}", params=params)).json()
+        self.assertEqual(result["alignment"], "revision_changed")
+        self.assertIsNone(result["shared_sample"])
+        self.assertEqual(result["baseline"]["sample"]["input"], {"version": self.v1})
+        self.assertEqual(result["candidate"]["sample"]["revision_id"], self.updated_revision)
+        self.assertEqual(result["candidate"]["sample"]["input"], {"version": self.v2})
+
+        result = (await self.client.get(f"{path}/{removed}", params=params)).json()
+        self.assertEqual(result["alignment"], "baseline_only")
+        self.assertIsNone(result["candidate"])
+        self.assertEqual(result["baseline"]["trace_id"], traces[baseline_id, removed, 1])
+        self.assertEqual(result["baseline"]["sample"]["input"], {"version": self.v1})
+        result = (await self.client.get(f"{path}/{common}", params={**params, "repetition_number": 2})).json()
+        self.assertEqual(result["alignment"], "candidate_only")
+        self.assertIsNone(result["baseline"])
+        self.assertEqual(result["candidate"]["trace_id"], traces[candidate_id, common, 2])
+
+        self.assert_error(await self.client.get(f"{path}/{common}", params={**params, "repetition_number": 3}),
+                          404, "comparison_sample_not_found")
+        self.assert_error(await self.client.get(f"{path}/{common}", params={**params, "repetition_number": 0}),
+                          422, "invalid_request")
+        other = self.new_client()
+        await self.register("bob", other)
+        await self.login(other, username="bob")
+        for route in (path, f"{path}/{common}"):
+            self.assert_error(await other.get(route, params=params), 404, "experiment_not_found")
+
+    async def test_run_comparison_validates_runs_and_returns_empty_intersection(self):
+        path = "/api/v1/experiment-runs/compare/summary"
+        config = await self.save_config(evaluators=[self.evaluator_payload()])
+        start_path = f"/api/v1/runners/{self.runner_id}/experiment-configs/{config['id']}/runs"
+
+        async def start(example_id):
+            result = await self.client.post(start_path, json={"dataset_version_id": self.v1, "example_ids": [example_id]})
+            self.assertEqual(result.status_code, 201, result.text)
+            return result.json()["experiment_id"]
+
+        with patch.object(self.app.state.scheduler, "has_ready_runner", return_value=True):
+            baseline, candidate = [await start(example_id) for example_id in self.example_ids[:2]]
+        params = {"baseline_run_id": baseline, "candidate_run_id": candidate}
+        self.assert_error(await self.client.get(path, params=params), 409, "comparison_run_not_completed")
+        self.assert_error(await self.client.get(path, params={**params, "candidate_run_id": baseline}),
+                          422, "same_experiment_runs")
+        self.assert_error(await self.client.get(path, params={**params, "candidate_run_id": 2147483647}),
+                          404, "experiment_not_found")
+        self.assert_error(await self.new_client().get(path, params=params), 401, "not_authenticated")
+        other = self.new_client()
+        await self.register("bob", other)
+        await self.login(other, username="bob")
+        self.assert_error(await other.get(path, params=params), 404, "experiment_not_found")
+
+        imported = await self.client.post("/api/v1/datasets/import", data={"name": "独立数据集", "format": "jsonl"},
+                                          files={"file": ("sample.jsonl", '{"input":{"value":"example"}}\n')})
+        other_dataset = imported.json()["dataset_id"]
+        third = await self.client.post(f"/api/v1/datasets/{other_dataset}/experiments", json=self.payload())
+        self.assertEqual(third.status_code, 201, third.text)
+        async with self.database.transaction() as db:
+            await db.execute(update(Experiment).values(status="completed"))
+            await db.execute(update(Job).values(status="succeeded", output={}))
+        self.assert_error(await self.client.get(path, params={**params, "candidate_run_id": third.json()["experiment_id"]}),
+                          422, "comparison_dataset_mismatch")
+        response = await self.client.get(path, params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["executions"]["matched"], 0)
+        self.assertEqual(result["metrics"][0]["missing_pairs"], 0)
+        self.assertIsNone(result["metrics"][0]["delta"])
 
     async def test_detail_and_cancel_report_saved_evaluations_against_frozen_config(self):
         names = ("first", "second", "missing")

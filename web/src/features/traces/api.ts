@@ -1,3 +1,5 @@
+import { infiniteQueryOptions } from '@tanstack/react-query'
+import { privateKey } from '../../app/queryClient'
 import { apiRequest } from '../../lib/api'
 import type { Page } from '../datasets/api'
 
@@ -32,6 +34,15 @@ export function getTraces(page: number, traceId: string, signal: AbortSignal) {
 export function getTrace(traceId: string, afterSpanId: string | null, signal: AbortSignal) {
   const query = afterSpanId ? `?after_span_id=${encodeURIComponent(afterSpanId)}` : ''
   return apiRequest<TraceDetail>(`/traces/${encodeURIComponent(traceId)}${query}`, { signal })
+}
+
+export function traceQueryOptions(userId: number, traceId: string) {
+  return infiniteQueryOptions({
+    queryKey: [...privateKey, userId, 'trace', traceId],
+    queryFn: ({ signal, pageParam }) => getTrace(traceId, pageParam, signal),
+    initialPageParam: null as string | null,
+    getNextPageParam: (page) => page.next_span_id ?? undefined,
+  })
 }
 
 export function getSpan(traceId: string, spanId: string, signal: AbortSignal) {

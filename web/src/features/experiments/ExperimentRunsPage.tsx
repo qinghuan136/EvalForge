@@ -78,8 +78,11 @@ export function ExperimentRunsPage({ userId }: { userId: number }) {
           <th scope="row"><Link to={runDetailPath(item.experiment_id)} state={{ returnTo }}>{item.name}</Link>
             <small>Run #{item.experiment_id}</small></th>
           <td><Link to={configPath(item.config_group_id)} aria-label={`查看 ${item.name} 的配置组`}>v{item.config_version}</Link></td>
-          <td>#{item.dataset_version_id}</td><td>{statusLabels[item.status]}</td>
-          <td>{processed(item.progress)} / {item.progress.job_count}</td>
+          <td>#{item.dataset_version_id}</td><td><span className="run-state" data-status={item.status}>{statusLabels[item.status]}</span></td>
+          <td><div className="job-progress">
+            <span>{processed(item.progress)} / {item.progress.job_count}</span>
+            <progress aria-label="已处理 Job" max={item.progress.job_count || 1} value={processed(item.progress)} />
+          </div></td>
           <td>{new Date(item.created_at).toLocaleString()}</td>
         </tr>)}</tbody>
       </table></div> : <p className="panel-message">{group || version || status ? '暂无匹配的 Run。' : '暂无 Run。'}{' '}

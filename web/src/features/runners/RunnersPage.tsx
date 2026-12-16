@@ -42,7 +42,7 @@ export function RunnersPage({ userId }: { userId: number }) {
     <>
       <header className="page-heading">
         <h1>Runners</h1>
-        <p>查看客户端连接状态。</p>
+        <p>管理本地执行节点，查看连接状态与执行能力。</p>
         <button className="button button-primary page-action" onClick={() => setDialog(null)}>创建 Runner</button>
       </header>
       <section className="runner-panel" aria-label="Runner 列表" aria-busy={runners.isFetching}>
@@ -58,7 +58,9 @@ export function RunnersPage({ userId }: { userId: number }) {
         {data?.items.length ? (
           <table className="runner-table">
             <thead>
-              <tr><th scope="col">Runner</th><th scope="col">连接状态</th></tr>
+              <tr><th scope="col">Runner</th><th scope="col" className="runner-meta">执行能力</th>
+                <th scope="col" className="runner-meta">最近在线</th>
+                <th scope="col">连接状态</th></tr>
             </thead>
             <tbody>
               {data.items.map((runner) => {
@@ -67,9 +69,16 @@ export function RunnersPage({ userId }: { userId: number }) {
                 return (
                   <tr key={runner.runner_id}>
                     <th scope="row" className="runner-identity">
+                      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.6">
+                        <rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" />
+                        <path d="M6 7.5h3m-3 9h3" />
+                      </svg>
                       <button className="text-link" onClick={() => setDialog(runner.runner_id)}>{runner.name}</button>
                       <span>{runner.runner_id}</span>
                     </th>
+                    <td className="runner-meta">{runner.connection.capabilities.length
+                      ? runner.connection.capabilities.map(capability => <code key={capability}>{capability}</code>) : '—'}</td>
+                    <td className="runner-meta muted">{runner.last_seen_at ? new Date(runner.last_seen_at).toLocaleString() : '—'}</td>
                     <td className="runner-status" data-status={status}>
                       {status === 'disabled' ? '已停用' : connectionLabels[status]}
                     </td>
@@ -78,7 +87,10 @@ export function RunnersPage({ userId }: { userId: number }) {
               })}
             </tbody>
           </table>
-        ) : data ? <p className="panel-message">还没有 Runner。</p> : null}
+        ) : data ? <div className="panel-message runner-empty">
+            <h2>还没有 Runner</h2>
+            <p>创建 Runner，获取连接凭据后在本地启动客户端。</p>
+          </div> : null}
         {data ? (
           <div className="list-footer">
             {lastPage > 1 ? (

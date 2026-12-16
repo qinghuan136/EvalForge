@@ -20,10 +20,17 @@ export type EvaluationDraft = BuiltinDraft | CodeDraft
 const rules: Record<string, string> = {
   contains: '包含文本', exact_match: '完全匹配', regex: '正则匹配',
   levenshtein_distance: '编辑距离', json_distance: 'JSON 差异',
+  json_schema: 'JSON Schema 校验', json_subset: 'JSON 子集匹配', numeric_match: '数值容差匹配',
+  list_f1: '列表 F1', retrieval_recall_at_k: '检索 Recall@K',
 }
-const labels: Record<string, string> = { actual: '实际值', expected: '预期值', case_sensitive: '区分大小写' }
+const labels: Record<string, string> = {
+  actual: '实际值', expected: '预期值', case_sensitive: '区分大小写',
+  schema_definition: 'JSON Schema', parse_strings: '将字符串解析为 JSON', tolerance: '绝对误差容限',
+  k: '检索排名截断位置',
+}
 
 function parameter(draft: BuiltinDraft, definition: EvaluatorDefinition, name: string): Parameter {
+  if (name === 'schema_definition' || name === 'k') return draft.parameters[name] ?? { source: 'literal', value: '' }
   return draft.parameters[name] ?? { source: definition.input_schema.required?.includes(name) ? 'path' : 'default', value: '' }
 }
 
@@ -164,7 +171,13 @@ export function EvaluationEditor({ userId, drafts, definitions, codeEvaluators, 
               const { source, value } = parameter(builtin, definition, key)
               const required = definition.input_schema.required?.includes(key)
               const label = labels[key] ? `${labels[key]}（${key}）` : key
-              const placeholder = key === 'expected' ? '$.reference.answer' : '$.output.answer'
+              let placeholder = key === 'expected' ? '$.reference.answer' : '$.output.answer'
+              if (definition.key === 'retrieval_recall_at_k') {
+                if (key === 'actual') placeholder = '$.output.retrieved_ids'
+                if (key === 'expected') placeholder = '$.reference.relevant_ids'
+                if (key === 'k') placeholder = '$.metadata.k'
+              }
+              if (definition.key === 'list_f1') placeholder = key === 'expected' ? '$.reference.items' : '$.output.items'
               const update = (next: Parameter) => {
                 onChange({ ...builtin, parameters: { ...builtin.parameters, [key]: next } })
               }
@@ -178,9 +191,13 @@ export function EvaluationEditor({ userId, drafts, definitions, codeEvaluators, 
                   </select></label>
                   {source === 'path' && <label className="field">{label}路径<input required maxLength={1024}
                     placeholder={placeholder} value={value} onChange={(event) => update({ source, value: event.target.value })} /></label>}
-                  {source === 'literal' && <label className="field">{label}固定值<input required={schema.type !== 'string'}
-                    placeholder={schema.type === 'string' ? '输入文本' : '输入 JSON 值'} value={value}
-                    onChange={(event) => update({ source, value: event.target.value })} /></label>}
+                  {source === 'literal' && <label className="field">{label}固定值
+                    {key === 'schema_definition' ? <textarea required rows={5} placeholder={'{"type": "object"}'}
+                      value={value} onChange={(event) => update({ source, value: event.target.value })} />
+                      : <input required={schema.type !== 'string'} type={key === 'k' ? 'number' : 'text'}
+                        min={key === 'k' ? 1 : undefined} placeholder={key === 'k' ? '例如 3' : schema.type === 'string' ? '输入文本' : '输入 JSON 值'}
+                        value={value} onChange={(event) => update({ source, value: event.target.value })} />}
+                  </label>}
                 </div>
               )
             })}

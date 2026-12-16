@@ -12,8 +12,9 @@ from ..errors import APIError
 from ..experiment_events import event_frame
 from ..schemas.common import MAX_DB_ID, StoredText
 from ..schemas.experiments import (
-    ExperimentCreate, ExperimentDetail, ExperimentPage, ExperimentRunCreate, ExperimentStatus, JobDetail, JobPage,
-    JobStatus,
+    ExperimentComparisonSampleDetail, ExperimentComparisonSampleFilter, ExperimentComparisonSamplePage,
+    ExperimentComparisonSummary, ExperimentCreate, ExperimentDetail, ExperimentPage, ExperimentRunCreate,
+    ExperimentStatus, JobDetail, JobPage, JobStatus,
 )
 from ..services.experiments import ExperimentService
 from ..services.experiment_lifecycle import SETTLED_JOBS
@@ -85,9 +86,50 @@ async def list_experiment_runs(page: int = Query(default=1, ge=1, le=MAX_DB_ID),
                                group_id: UUID | None = Query(default=None),
                                version: int | None = Query(default=None, ge=1, le=MAX_DB_ID),
                                status: ExperimentStatus | None = Query(default=None),
+                               dataset_id: int | None = Query(default=None, ge=1, le=MAX_DB_ID),
                                identity: Authenticated = Depends(current_user),
                                service: ExperimentService = Depends(experiment_service)):
-    return await service.list_runs(identity.user.id, page, pagesize, group_id=group_id, version=version, status=status)
+    return await service.list_runs(identity.user.id, page, pagesize, group_id=group_id, version=version, status=status,
+                                   dataset_id=dataset_id)
+
+
+@router.get("/experiment-runs/compare/summary", response_model=ExperimentComparisonSummary)
+async def compare_experiment_runs(baseline_run_id: int = Query(ge=1, le=MAX_DB_ID),
+                                  candidate_run_id: int = Query(ge=1, le=MAX_DB_ID),
+                                  identity: Authenticated = Depends(current_user),
+                                  service: ExperimentService = Depends(experiment_service)) -> ExperimentComparisonSummary:
+    return await service.compare_runs(identity.user.id, baseline_run_id, candidate_run_id)
+
+
+@router.get("/experiment-runs/compare/samples", response_model=ExperimentComparisonSamplePage)
+async def list_comparison_samples(
+    baseline_run_id: int = Query(ge=1, le=MAX_DB_ID),
+    candidate_run_id: int = Query(ge=1, le=MAX_DB_ID),
+    metric_key: StoredText | None = Query(default=None, min_length=1, max_length=100),
+    change: ExperimentComparisonSampleFilter = Query(default="all"),
+    page: int = Query(default=1, ge=1, le=MAX_DB_ID),
+    pagesize: int = Query(default=20, ge=1, le=100),
+    identity: Authenticated = Depends(current_user),
+    service: ExperimentService = Depends(experiment_service),
+) -> ExperimentComparisonSamplePage:
+    return await service.list_comparison_samples(
+        identity.user.id, baseline_run_id, candidate_run_id, metric_key=metric_key, change=change,
+        page=page, pagesize=pagesize,
+    )
+
+
+@router.get("/experiment-runs/compare/samples/{example_id}", response_model=ExperimentComparisonSampleDetail)
+async def get_comparison_sample(
+    example_id: int = Path(ge=1, le=MAX_DB_ID),
+    baseline_run_id: int = Query(ge=1, le=MAX_DB_ID),
+    candidate_run_id: int = Query(ge=1, le=MAX_DB_ID),
+    repetition_number: int = Query(ge=1, le=MAX_DB_ID),
+    identity: Authenticated = Depends(current_user),
+    service: ExperimentService = Depends(experiment_service),
+) -> ExperimentComparisonSampleDetail:
+    return await service.get_comparison_sample(
+        identity.user.id, baseline_run_id, candidate_run_id, example_id=example_id, repetition_number=repetition_number,
+    )
 
 
 @router.get("/datasets/{dataset_id}/experiments", response_model=ExperimentPage)

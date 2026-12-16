@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BeforeValidator, Field, FiniteFloat, JsonValue, field_validator, model_validator
+from pydantic import AfterValidator, BeforeValidator, Field, FiniteFloat, JsonValue, field_validator, model_validator
 
 from .auth import Schema
 from .common import StoredText, validate_database_json
@@ -15,6 +15,16 @@ def trim_name(value):
 
 EvaluatorName = Annotated[StoredText, BeforeValidator(trim_name), Field(min_length=1, max_length=100)]
 EvaluatorDescription = Annotated[StoredText, Field(max_length=2000)]
+
+
+def require_source(source: str) -> str:
+    if not source.strip():
+        raise ValueError("Source code must not be blank")
+    return source
+
+
+EvaluatorDraftSource = Annotated[StoredText, Field(max_length=100_000)]
+RunnableEvaluatorSource = Annotated[EvaluatorDraftSource, AfterValidator(require_source)]
 
 
 def _utc_time(value: datetime) -> datetime:
@@ -38,7 +48,7 @@ class CodeEvaluatorPatch(Schema):
 
 
 class CodeEvaluatorDraft(Schema):
-    source_code: StoredText = Field(max_length=100_000)
+    source_code: EvaluatorDraftSource
 
 
 class CodeEvaluatorDraftSaved(Schema):
@@ -58,14 +68,13 @@ class CodeEvaluatorContext(Schema):
 
 
 class CodeEvaluatorPreviewRequest(CodeEvaluatorDraft):
+    source_code: RunnableEvaluatorSource
     context: CodeEvaluatorContext
 
-    @field_validator("source_code")
-    @classmethod
-    def require_source(cls, source: str) -> str:
-        if not source.strip():
-            raise ValueError("Source code must not be blank")
-        return source
+
+class CodeEvaluatorTestFile(Schema):
+    name: Annotated[str, Field(max_length=80, pattern=r"^test_[a-zA-Z0-9_]+\.py$")]
+    source_code: RunnableEvaluatorSource
 
 
 class CodeEvaluatorPreviewResult(Schema):

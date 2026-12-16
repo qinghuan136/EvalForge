@@ -7,16 +7,19 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from evalforge.db import Database
-from evalforge.db.models import BuiltinEvaluator, CodeEvaluator, CodeEvaluatorVersion, DatasetEvaluators, Evaluator
+from evalforge.db.models import (
+    BuiltinEvaluator, CodeEvaluator, CodeEvaluatorVersion, DatasetEvaluators, Evaluator, LLMEvaluator, LLMEvaluatorVersion,
+)
 
 from ..errors import APIError
 from ..evaluators.builtin import BuiltinEvaluator as BuiltinRule
 from ..evaluators.builtin import get_builtin_evaluator, list_builtin_evaluators
 from ..evaluators.input_mapping import is_single_value_path
+from ..evaluators.judge import validate_judge_mapping
 from ..schemas.evaluators import (
     BuiltinEvaluatorDefinition, CodeEvaluationConfig, CodeEvaluationSnapshot, DatasetEvaluatorDetail,
     DatasetEvaluatorPage, EvaluatorConfig, EvaluatorSnapshot, ExperimentEvaluatorConfig,
-    ExperimentEvaluatorSnapshot, InputMapping,
+    ExperimentEvaluatorSnapshot, InputMapping, LLMEvaluationConfig, LLMEvaluationSnapshot,
 )
 from .auth import locked_user
 from .datasets import require_owned_dataset
@@ -41,10 +44,14 @@ def _validate_mapping(mapping: InputMapping, rule: type[BuiltinRule]) -> None:
         if not is_single_value_path(path):
             raise APIError(422, "invalid_input_mapping", "评分参数路径必须指向一个明确的值")
     for name, value in literals.items():
+        field = fields[name]
         try:
-            TypeAdapter(fields[name].annotation).validate_python(value, strict=True)
+            # Check the literal's type before applying constraints or scorer-side coercion.
+            TypeAdapter(field.annotation).validate_python(value, strict=True)
+            if field.metadata:
+                TypeAdapter(field.rebuild_annotation()).validate_python(value, strict=True)
         except ValidationError:
-            raise APIError(422, "invalid_input_mapping", "固定值类型与评分器的参数定义不符") from None
+            raise APIError(422, "invalid_input_mapping", "固定值不符合评分器的参数定义") from None
 
 
 async def _builtin_id(db: AsyncSession, rule: type[BuiltinRule]) -> int:
@@ -127,6 +134,19 @@ async def build_experiment_evaluator_snapshots(db: AsyncSession, owner_id: int,
         if any(row.archived_at is not None for row in versions.values()):
             raise APIError(409, "code_evaluator_archived", "请移除已归档的评分器，或选择其他评分器")
 
+    llm_ids = {config.llm_evaluator_version_id for config in configs if isinstance(config, LLMEvaluationConfig)}
+    llm_versions = {}
+    if llm_ids:
+        version = LLMEvaluatorVersion
+        rows = await db.execute(select(version, LLMEvaluator.name, LLMEvaluator.archived_at)
+                                .join(LLMEvaluator, version.evaluator_id == LLMEvaluator.id)
+                                .where(version.id.in_(llm_ids), LLMEvaluator.user_id == owner_id))
+        llm_versions = {release.id: (release, name, archived_at) for release, name, archived_at in rows}
+        if llm_versions.keys() != llm_ids:
+            raise APIError(404, "llm_evaluator_version_not_found", "LLM 评分器发布版本不存在")
+        if any(archived_at is not None for _, _, archived_at in llm_versions.values()):
+            raise APIError(409, "llm_evaluator_archived", "请移除已归档的 LLM 评分器，或选择其他评分器")
+
     snapshots: list[ExperimentEvaluatorSnapshot] = []
     for config in configs:
         if isinstance(config, CodeEvaluationConfig):
@@ -134,6 +154,15 @@ async def build_experiment_evaluator_snapshots(db: AsyncSession, owner_id: int,
             snapshots.append(CodeEvaluationSnapshot(
                 **config.model_dump(), code_evaluator_id=version_row.evaluator_id, code_evaluator_name=version_row.name,
                 code_evaluator_version_number=version_row.version_number,
+            ))
+            continue
+        if isinstance(config, LLMEvaluationConfig):
+            release, name, _ = llm_versions[config.llm_evaluator_version_id]
+            validate_judge_mapping(config.input_mapping, {variable["name"] for variable in release.input_variables})
+            snapshots.append(LLMEvaluationSnapshot(
+                **config.model_dump(), llm_evaluator_id=release.evaluator_id, llm_evaluator_name=name,
+                llm_evaluator_version_number=release.version_number,
+                output_configs=[{**output, "name": config.name} for output in release.output_configs],
             ))
             continue
         rule = _validated_rule(config)

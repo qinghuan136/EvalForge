@@ -240,9 +240,32 @@
   "llm_evaluators": {
     "id": false,
     "kind": false,
-    "prompt_id": false,
+    "prompt_id": true,
     "prompt_version_tag_id": true,
+    "draft_model_setting_id": true,
+    "draft_prompt": true,
+    "draft_input_variables": false,
+    "draft_output_configs": false,
+    "updated_at": false
+  },
+  "llm_evaluator_versions": {
+    "id": false,
+    "evaluator_id": false,
+    "version_number": false,
+    "model_setting_id": false,
+    "prompt": false,
+    "input_variables": false,
     "output_configs": false,
+    "created_at": false
+  },
+  "user_settings": {
+    "id": false,
+    "user_id": false,
+    "type": false,
+    "setting_key": false,
+    "config": false,
+    "api_key_ciphertext": true,
+    "created_at": false,
     "updated_at": false
   },
   "builtin_evaluators": {

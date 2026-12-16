@@ -3,7 +3,7 @@ import { useInfiniteQuery, useQuery } from '@tanstack/react-query'
 import { Link, useLocation, useParams } from 'react-router'
 import { privateKey } from '../../app/queryClient'
 import { ApiError, errorMessage } from '../../lib/api'
-import { getSpan, getTrace, traceIdPattern } from './api'
+import { getSpan, traceIdPattern, traceQueryOptions } from './api'
 import type { SpanDetail } from './api'
 import { displayDuration, displayTime, jobReturnTo, statusLabel } from './display'
 import { TraceTree } from './TraceTree'
@@ -30,7 +30,7 @@ function SpanInfo({ span }: { span: SpanDetail }) {
   </>
 }
 
-function SpanInspector({ userId, traceId, spanId }: { userId: number; traceId: string; spanId: string }) {
+export function SpanInspector({ userId, traceId, spanId }: { userId: number; traceId: string; spanId: string }) {
   const [tab, setTab] = useState<SpanTab>('基础信息')
   const details = useQuery({
     queryKey: [...privateKey, userId, 'span', traceId, spanId],
@@ -67,12 +67,7 @@ function TraceDetail({ userId, traceId }: { userId: number; traceId: string }) {
   const back = jobReturnTo(location.state)
   const listSearch = (location.state as { traceListSearch?: unknown } | null)?.traceListSearch
   const listPath = '/traces' + (typeof listSearch === 'string' && listSearch.startsWith('?') ? listSearch : '')
-  const query = useInfiniteQuery({
-    queryKey: [...privateKey, userId, 'trace', traceId],
-    queryFn: ({ signal, pageParam }) => getTrace(traceId, pageParam, signal),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_span_id ?? undefined,
-  })
+  const query = useInfiniteQuery(traceQueryOptions(userId, traceId))
   const pages = query.data?.pages
   const spans = useMemo(() => pages?.flatMap((page) => page.spans) ?? [], [pages])
   const trace = pages?.[pages.length - 1]

@@ -2,6 +2,7 @@
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from hashlib import sha256
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -35,6 +36,27 @@ def _check_reserved_name(name: str | None) -> None:
         raise _name_conflict()
 
 
+def draft_hash(source: str | None) -> str:
+    return sha256((source or "").encode("utf-8")).hexdigest()
+
+
+def _check_draft_hash(row: CodeEvaluator, expected: str | None) -> None:
+    if expected is not None and draft_hash(row.draft_source_code) != expected:
+        raise APIError(409, "code_evaluator_draft_conflict", "评分器草稿已变化，请重新读取并确认")
+
+
+@asynccontextmanager
+async def evaluator_named_transaction(database: Database, name: str | None):
+    try:
+        async with database.transaction() as db:
+            yield db
+    except IntegrityError:
+        async with database.transaction() as db:
+            if name is not None and await db.scalar(select(Evaluator.id).where(Evaluator.name == name)) is not None:
+                raise _name_conflict() from None
+        raise
+
+
 class CodeEvaluatorService:
     def __init__(self, database: Database):
         self.database = database
@@ -53,18 +75,6 @@ class CodeEvaluatorService:
             raise APIError(409, "code_evaluator_archived", "评分器已归档")
         return row
 
-    @asynccontextmanager
-    async def _named_transaction(self, name: str | None):
-        try:
-            async with self.database.transaction() as db:
-                yield db
-        except IntegrityError:
-            # The unique constraint also covers concurrent writes from different owners.
-            async with self.database.transaction() as db:
-                if name is not None and await db.scalar(select(Evaluator.id).where(Evaluator.name == name)) is not None:
-                    raise _name_conflict() from None
-            raise
-
     @staticmethod
     async def _detail(db: AsyncSession, row: CodeEvaluator) -> CodeEvaluatorDetail:
         latest = (await db.execute(select(*VERSION_COLUMNS).where(_versions(row.id))
@@ -74,7 +84,7 @@ class CodeEvaluatorService:
                                    latest_version=CodeEvaluatorVersionSummary.model_validate(latest) if latest else None)
 
     async def create(self, owner_id: int, auth_version: int, data: CodeEvaluatorCreate) -> CodeEvaluatorDetail:
-        async with self._named_transaction(data.name) as db:
+        async with evaluator_named_transaction(self.database, data.name) as db:
             await locked_user(db, owner_id, auth_version)
             _check_reserved_name(data.name)
             row = CodeEvaluator(user_id=owner_id, name=data.name, description=data.description)
@@ -114,7 +124,7 @@ class CodeEvaluatorService:
 
     async def update(self, owner_id: int, auth_version: int, evaluator_id: int,
                      data: CodeEvaluatorPatch) -> CodeEvaluatorDetail:
-        async with self._named_transaction(data.name) as db:
+        async with evaluator_named_transaction(self.database, data.name) as db:
             await locked_user(db, owner_id, auth_version)
             row = await self._editable(db, owner_id, evaluator_id)
             _check_reserved_name(data.name)
@@ -124,10 +134,11 @@ class CodeEvaluatorService:
             return await self._detail(db, row)
 
     async def save_draft(self, owner_id: int, auth_version: int, evaluator_id: int,
-                         source: str) -> CodeEvaluatorDraftSaved:
+                         source: str, *, expected_draft_hash: str | None = None) -> CodeEvaluatorDraftSaved:
         async with self.database.transaction() as db:
             await locked_user(db, owner_id, auth_version)
             row = await self._editable(db, owner_id, evaluator_id)
+            _check_draft_hash(row, expected_draft_hash)
             row.draft_source_code = source
             return CodeEvaluatorDraftSaved(draft_source_code=source)
 
@@ -139,10 +150,12 @@ class CodeEvaluatorService:
                 row.archived_at = datetime.now(timezone.utc)
             return await self._detail(db, row)
 
-    async def publish(self, owner_id: int, auth_version: int, evaluator_id: int) -> CodeEvaluatorVersionSummary:
+    async def publish(self, owner_id: int, auth_version: int, evaluator_id: int,
+                      *, expected_draft_hash: str | None = None) -> CodeEvaluatorVersionSummary:
         async with self.database.transaction() as db:
             await locked_user(db, owner_id, auth_version)
             row = await self._editable(db, owner_id, evaluator_id)
+            _check_draft_hash(row, expected_draft_hash)
             if not row.draft_source_code or not row.draft_source_code.strip():
                 raise APIError(409, "draft_required", "请先保存非空草稿")
             number = await db.scalar(select(func.max(CodeEvaluatorVersion.version_number)).where(_versions(row.id)))
